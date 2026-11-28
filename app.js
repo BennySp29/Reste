@@ -6,13 +6,14 @@ import {
   clampPayday,
   computeBudgetModel,
   computeMonthlyAmount,
+  computePrepaymentTarget,
   getCurrentCycleKey,
   getCycleKeyForDate,
   getCycleRange,
   getNextCycleKey,
-} from './budget-engine.js?v=13';
+} from './budget-engine.js?v=14';
 
-const APP_VERSION = '2.3';
+const APP_VERSION = '2.4';
 
 const SUPABASE_URL = 'https://rpegjcnwtsjdbqrxxzrm.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_3QFbL-uHbTadq5eQpUdDiA_hTicgtOL';
@@ -55,6 +56,7 @@ const state = {
   showShareCode: false,
   rollingOver: false,
   authMode: 'login',
+  passwordRecovery: false,
   darkMode: localStorage.getItem('reste_dark') === '1',
   online: navigator.onLine,
   channel: null,
@@ -62,6 +64,7 @@ const state = {
   offlineQueue: [],
   flushing: false,
   selectedLogPot: '',
+  selectedSpendPaidBy: 'joint',
 };
 
 // ─── HELPERS ──────────────────────────────────────────────────────────────────
@@ -148,6 +151,48 @@ function toAuthEmail(identifier) {
   if (clean.includes('@')) return clean;
   const slug = clean.replace(/[^a-z0-9._-]/g, '');
   return slug ? `${slug}@users.reste.app` : '';
+}
+
+async function checkPasswordPwned(password) {
+  if (!password || !window.crypto?.subtle || !navigator.onLine) {
+    return { pwned: false, skipped: true };
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 3500);
+  try {
+    const buf = await window.crypto.subtle.digest('SHA-1', new TextEncoder().encode(password));
+    const hex = Array.from(new Uint8Array(buf))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('')
+      .toUpperCase();
+    const prefix = hex.slice(0, 5);
+    const suffix = hex.slice(5);
+    const res = await fetch(`https://api.pwnedpasswords.com/range/${prefix}`, {
+      headers: { 'Add-Padding': 'true' },
+      signal: ctrl.signal,
+    });
+    if (!res.ok) return { pwned: false, skipped: true };
+    const text = await res.text();
+    for (const line of text.split(/\r?\n/)) {
+      const [hashSuffix, countStr] = line.split(':');
+      if (hashSuffix === suffix) {
+        const count = parseInt(countStr, 10) || 0;
+        return { pwned: count > 0, count };
+      }
+    }
+    return { pwned: false, count: 0 };
+  } catch {
+    return { pwned: false, skipped: true };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function assertPasswordSafe(password) {
+  const res = await checkPasswordPwned(password);
+  if (res.pwned) {
+    throw new Error('This password appeared in a known data breach. Please choose a different password.');
+  }
 }
 
 function queueStorageKey() {
@@ -327,6 +372,13 @@ async function loadProfileAndHousehold() {
   const { data: sessData } = await sb.auth.getSession();
   const session = sessData?.session;
 
+  if (state.passwordRecovery) {
+    state.user = session?.user || null;
+    teardownRealtime();
+    showView('recovery');
+    return;
+  }
+
   if (!session?.user) {
     state.user = null;
     state.profile = null;
@@ -448,7 +500,7 @@ async function fetchHouseholdData(householdId) {
     sb.from('households').select('*').eq('id', householdId).single(),
     sb.from('household_members').select('*').eq('household_id', householdId),
     sb.from('profiles').select('id, username, display_name, avatar_color'),
-    sb.from('budget_items').select('*').eq('household_id', householdId).order('sort_order', { ascending: true }).order('created_at', { ascending: true }),
+    sb.from('budget_items').select('*').eq('household_id', householdId).eq('archived_cycle', '').order('sort_order', { ascending: true }).order('created_at', { ascending: true }),
     sb.from('spend_logs').select('*').eq('household_id', householdId).order('spend_date', { ascending: false }).order('created_at', { ascending: false }),
     sb.from('monthly_snapshots').select('*').eq('household_id', householdId).order('month_key', { ascending: true }),
     sb.from('cycle_notices').select('*').eq('household_id', householdId).eq('dismissed', false).order('created_at', { ascending: false }),
@@ -806,6 +858,10 @@ async function importJSONBackup(file) {
     custom_split_a: it.custom_split_a !== null && it.custom_split_a !== undefined ? Number(it.custom_split_a) : null,
     paid_by: it.paid_by || '',
     is_paid: Boolean(it.is_paid),
+    is_one_off: Boolean(it.is_one_off),
+    is_auto_paid: Boolean(it.is_auto_paid),
+    due_date: it.due_date || null,
+    archived_cycle: it.archived_cycle || '',
     notes: it.notes || '',
     start_cycle: it.start_cycle || '',
     sort_order: Number(it.sort_order || 0),
@@ -858,7 +914,7 @@ async function importJSONBackup(file) {
 
 // ─── VIEW SWITCHING ───────────────────────────────────────────────────────────
 function showView(view) {
-  ['view-loading', 'view-auth', 'view-household-setup'].forEach((id) => $(id).classList.add('hidden'));
+  ['view-loading', 'view-auth', 'view-recovery', 'view-household-setup'].forEach((id) => $(id).classList.add('hidden'));
   ['panel-overview', 'panel-joint', 'panel-spend', 'panel-personal', 'panel-household'].forEach((id) =>
     $(id).classList.remove('active')
   );
@@ -871,6 +927,9 @@ function showView(view) {
   else if (view === 'auth') {
     $('topbar-sub').textContent = 'Household Budget Planner';
     $('view-auth').classList.remove('hidden');
+  } else if (view === 'recovery') {
+    $('topbar-sub').textContent = 'Reset Password';
+    $('view-recovery').classList.remove('hidden');
   } else if (view === 'household-setup') {
     $('topbar-sub').textContent = 'Set up your household';
     $('view-household-setup').classList.remove('hidden');
@@ -1189,8 +1248,8 @@ function renderSplitSliderCard(m, compact = false) {
 
       ${compact
       ? `<div style="display:flex;justify-content:space-between;font-size:12px;color:var(--ink2);margin-top:8px;padding-top:8px;border-top:1px dashed var(--paper3);">
-            <span>${esc(pA)} Transfer: <strong class="num" data-live-transfer-a>${fmtMoney(m.transferA)}</strong></span>
-            <span>${esc(pB)} Transfer: <strong class="num" data-live-transfer-b>${fmtMoney(m.transferB)}</strong></span>
+            <span>${esc(pA)} Transfer: <strong class="num" data-live-transfer-a>${fmtMoney(m.netTransferA)}</strong></span>
+            <span>${esc(pB)} Transfer: <strong class="num" data-live-transfer-b>${fmtMoney(m.netTransferB)}</strong></span>
           </div>`
       : `<div class="contrib-grid">
             <div class="contrib-box">
@@ -1198,14 +1257,16 @@ function renderSplitSliderCard(m, compact = false) {
               <div class="contrib-line"><span>Bills share</span><span class="num" data-live-bills-a-box>${fmtMoney(m.jointBillsA)}</span></div>
               <div class="contrib-line"><span>Round-up extra</span><span class="num" data-live-extra-a>${fmtMoney(m.partnerA.jointExtra)}</span></div>
               <div class="contrib-line"><span>Optional (+/-)</span>${valPillHtml({ kind: 'hh-opt-a', val: m.partnerA.jointOptional, allowNeg: true, small: true })}</div>
-              <div class="contrib-line total"><span>Joint Transfer</span><span class="num" data-live-transfer-a>${fmtMoney(m.transferA)}</span></div>
+              ${m.personalCardCreditA ? `<div class="contrib-line"><span>Personal card credit</span><span class="num" style="color:var(--emerald);">${fmtMoney(-m.personalCardCreditA)}</span></div>` : ''}
+              <div class="contrib-line total"><span>Joint Transfer</span><span class="num" data-live-transfer-a>${fmtMoney(m.netTransferA)}</span></div>
             </div>
             <div class="contrib-box">
               <div class="contrib-hdr"><span>${esc(pB)}</span><span class="badge gold">Auto £50</span></div>
               <div class="contrib-line"><span>Bills share</span><span class="num" data-live-bills-b-box>${fmtMoney(m.jointBillsB)}</span></div>
               <div class="contrib-line"><span>Round-up extra</span><span class="num" data-live-extra-b>${fmtMoney(m.partnerB.jointExtra)}</span></div>
               <div class="contrib-line"><span>Optional (+/-)</span>${valPillHtml({ kind: 'hh-opt-b', val: m.partnerB.jointOptional, allowNeg: true, small: true })}</div>
-              <div class="contrib-line total"><span>Joint Transfer</span><span class="num" data-live-transfer-b>${fmtMoney(m.transferB)}</span></div>
+              ${m.personalCardCreditB ? `<div class="contrib-line"><span>Personal card credit</span><span class="num" style="color:var(--emerald);">${fmtMoney(-m.personalCardCreditB)}</span></div>` : ''}
+              <div class="contrib-line total"><span>Joint Transfer</span><span class="num" data-live-transfer-b>${fmtMoney(m.netTransferB)}</span></div>
             </div>
           </div>`
     }
@@ -1242,8 +1303,8 @@ function bindSplitSlider(rootEl) {
     setAll('[data-live-bills-b], [data-live-bills-b-box]', fmtMoney(live.jointBillsB));
     setAll('[data-live-extra-a]', fmtMoney(live.partnerA.jointExtra));
     setAll('[data-live-extra-b]', fmtMoney(live.partnerB.jointExtra));
-    setAll('[data-live-transfer-a]', fmtMoney(live.transferA));
-    setAll('[data-live-transfer-b]', fmtMoney(live.transferB));
+    setAll('[data-live-transfer-a]', fmtMoney(live.netTransferA));
+    setAll('[data-live-transfer-b]', fmtMoney(live.netTransferB));
     setAll('[data-live-joint-reste], [data-live-joint-reste-hero]', fmtMoney(live.jointDisposable));
     const myPartner = getMyPersonalScope() === 'partner_b' ? live.partnerB : live.partnerA;
     setAll('[data-live-my-reste]', fmtMoney(myPartner.disposable));
@@ -1570,6 +1631,8 @@ function renderUpcomingCardHtml(title, cycleLabel, upcomingItems, footerLeft, fo
                         <div class="item-name">
                           <span>${esc(item.name)}</span>
                           <span class="badge gold">${esc(SECTION_LABELS[item.section] || item.section)}</span>
+                          ${item.is_one_off ? '<span class="badge">One-off</span>' : ''}
+                          ${item.is_auto_paid ? '<span class="badge emerald">Auto</span>' : ''}
                         </div>
                         ${item.notes ? `<div class="item-sub">${esc(item.notes)}</div>` : ''}
                       </div>
@@ -1626,19 +1689,27 @@ function renderJoint(m) {
         const freqLbl = isPrepayment
           ? FREQUENCY_OPTIONS.find((f) => f.value === item.frequency)?.label || item.frequency
           : '';
+        const prepTarget = isPrepayment ? computePrepaymentTarget(item) : null;
+        const isAutoPaid = Boolean(item.is_auto_paid);
         return `
         <div class="item-row" style="cursor:default;">
-          <div class="item-chk ${item.is_paid ? 'on' : ''}" data-toggle-paid="${item.id}" title="Mark paid">✓</div>
+          ${isAutoPaid
+            ? '<div class="item-chk on auto" data-auto-paid="1" title="Auto-paid Direct Debit">DD</div>'
+            : `<div class="item-chk ${item.is_paid ? 'on' : ''}" data-toggle-paid="${item.id}" title="Mark paid">✓</div>`
+          }
           <div class="item-main clickable" data-edit-item="${item.id}" title="Tap to edit details">
             <div class="item-name">
               <span>${esc(item.name)}</span>
               <span class="badge">${esc(item.category)}</span>
               ${isPrepayment ? `<span class="badge gold">${esc(freqLbl)}</span>` : ''}
+              ${item.is_one_off ? '<span class="badge gold">One-off</span>' : ''}
+              ${isAutoPaid ? '<span class="badge emerald">Auto</span>' : ''}
             </div>
             <div class="item-sub">
               <span>${esc(pA)}: ${fmtMoney(shareA)}</span>
               <span>${esc(pB)}: ${fmtMoney(shareB)}</span>
               ${isPrepayment ? `<span>Bill:</span> ${valPillHtml({ kind: 'item-prepay-raw', id: item.id, val: item.raw_cost ?? item.amount, small: true })}` : ''}
+              ${prepTarget ? (prepTarget.isOverdue ? `<span class="prep-overdue">Renewal due (${esc(prepTarget.dueLabel)})</span>` : `<span>Due ${esc(prepTarget.dueLabel)} (${esc(prepTarget.countdownLabel)})</span><span class="prep-target">Target saved: ${fmtMoney(prepTarget.targetSaved)}</span>`) : ''}
               ${item.paid_by ? `<span>Paid by ${esc(item.paid_by)}</span>` : ''}
             </div>
           </div>
@@ -1824,8 +1895,34 @@ function renderJoint(m) {
   attachInlineEditors($('panel-joint'));
 }
 
+const DEFAULT_SPEND_NOTES = ['Weekly Shop', 'Supermarket', 'Fuel', 'Chemist', 'Takeaway', 'Coffee'];
+
+function getSpendNotePresets(potName) {
+  const counts = new Map();
+  const display = new Map();
+  const bump = (note, weight) => {
+    const clean = String(note || '').trim();
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    counts.set(key, (counts.get(key) || 0) + weight);
+    if (!display.has(key)) display.set(key, clean);
+  };
+  state.spendLogs.forEach((l) => {
+    bump(l.note, l.pot_name === potName ? 3 : 1);
+  });
+  const ranked = [...counts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .map(([key]) => display.get(key));
+  DEFAULT_SPEND_NOTES.forEach((d) => {
+    if (!counts.has(d.toLowerCase())) ranked.push(d);
+  });
+  return ranked.slice(0, 6);
+}
+
 function renderSpend(m, activeMonth) {
   const h = state.household;
+  const pA = h.partner_a_name || 'Partner 1';
+  const pB = h.partner_b_name || 'Partner 2';
   const pots = m.budgetedExpenses;
   if (!state.selectedLogPot && pots.length) state.selectedLogPot = pots[0].name;
 
@@ -1833,6 +1930,8 @@ function renderSpend(m, activeMonth) {
   const totalSpentMonth = m.monthLogs.reduce((s, l) => s + Number(l.amount || 0), 0);
   const totalBudgetMonth = pots.reduce((s, p) => s + Number(p.amount || 0), 0);
   const currentCycleKey = getCurrentCycleKey(paydayDay);
+  const notePresets = getSpendNotePresets(state.selectedLogPot || pots[0]?.name || '');
+  const paidBy = state.selectedSpendPaidBy || 'joint';
 
   const potBalancesHtml = m.potTrackers
     .map((p) => {
@@ -1899,8 +1998,19 @@ function renderSpend(m, activeMonth) {
           </div>
         </div>
         <div class="fg">
+          <div class="fl">Paid From</div>
+          <div class="seg-tabs" style="margin-bottom:0;padding:3px;">
+            <button type="button" class="seg-tab ${paidBy === 'joint' ? 'on' : ''}" data-spend-paidby="joint" style="padding:6px 8px;font-size:12px;">Joint Card</button>
+            <button type="button" class="seg-tab ${paidBy === 'partner_a' ? 'on' : ''}" data-spend-paidby="partner_a" style="padding:6px 8px;font-size:12px;">${esc(pA)}</button>
+            <button type="button" class="seg-tab ${paidBy === 'partner_b' ? 'on' : ''}" data-spend-paidby="partner_b" style="padding:6px 8px;font-size:12px;">${esc(pB)}</button>
+          </div>
+        </div>
+        <div class="fg">
           <label class="fl" for="inline-spend-note">Note (optional)</label>
           <input class="fi" id="inline-spend-note" type="text" placeholder="e.g. Weekly shop" />
+          <div class="chip-strip note-chips">
+            ${notePresets.map((n) => `<button type="button" class="chip chip-sm" data-note-chip="${esc(n)}">${esc(n)}</button>`).join('')}
+          </div>
         </div>
         <button class="btn btn-primary btn-full" type="submit" ${pots.length ? '' : 'disabled'}>Save Spend</button>
       </form>
@@ -1916,13 +2026,20 @@ function renderSpend(m, activeMonth) {
       <div class="item-list">
         ${m.monthLogs.length
       ? m.monthLogs
-        .map(
-          (l) => `
+        .map((l) => {
+          const payerBadge =
+            l.paid_by === 'partner_a'
+              ? `<span class="badge gold">Paid by ${esc(pA)}</span>`
+              : l.paid_by === 'partner_b'
+                ? `<span class="badge gold">Paid by ${esc(pB)}</span>`
+                : '';
+          return `
               <div class="item-row" style="cursor:default;">
                 <div class="item-main clickable" data-edit-log="${l.id}" title="Tap to edit receipt">
                   <div class="item-name">
                     <span>${esc(l.pot_name)}</span>
                     <span class="badge">${esc(l.spend_date)}</span>
+                    ${payerBadge}
                   </div>
                   <div class="item-sub">
                     ${l.note ? `<span>${esc(l.note)}</span>` : '<span>Receipt</span>'}
@@ -1932,8 +2049,8 @@ function renderSpend(m, activeMonth) {
                 <div class="item-right">
                   ${valPillHtml({ kind: 'spend-amount', id: l.id, val: l.amount, allowNeg: true })}
                 </div>
-              </div>`
-        )
+              </div>`;
+        })
         .join('')
       : '<div class="empty-note">No receipts logged in this cycle yet.</div>'}
       </div>
@@ -1947,6 +2064,23 @@ function renderSpend(m, activeMonth) {
       renderSpend(m, activeMonth);
     })
   );
+  $('panel-spend').querySelectorAll('[data-spend-paidby]').forEach((b) =>
+    b.addEventListener('click', () => {
+      state.selectedSpendPaidBy = b.dataset.spendPaidby;
+      $('panel-spend').querySelectorAll('[data-spend-paidby]').forEach((other) => other.classList.toggle('on', other === b));
+    })
+  );
+  $('panel-spend').querySelectorAll('[data-note-chip]').forEach((b) =>
+    b.addEventListener('click', () => {
+      const inp = $('inline-spend-note');
+      if (!inp) return;
+      const val = b.dataset.noteChip;
+      inp.value = inp.value.trim().toLowerCase() === val.toLowerCase() ? '' : val;
+      $('panel-spend').querySelectorAll('[data-note-chip]').forEach((other) =>
+        other.classList.toggle('on', inp.value.trim().toLowerCase() === other.dataset.noteChip.toLowerCase())
+      );
+    })
+  );
   $('inline-spend-form')?.addEventListener('submit', async (e) => {
     e.preventDefault();
     const amt = readSignedAmt('inline-spend-amt', NaN);
@@ -1956,6 +2090,8 @@ function renderSpend(m, activeMonth) {
     if (!potName || Number.isNaN(amt)) return;
     const potObj = pots.find((p) => p.name === potName);
     const monthKey = getCycleKeyForDate(spendDate, paydayDay);
+    const selectedPaidBy = state.selectedSpendPaidBy || 'joint';
+    state.selectedSpendPaidBy = 'joint';
     const msg =
       monthKey < currentCycleKey
         ? `Saved ${fmtMoney(amt)} to archived cycle (${getCycleRange(monthKey, paydayDay).shortLabel})`
@@ -1971,7 +2107,7 @@ function renderSpend(m, activeMonth) {
           month_key: monthKey,
           spend_date: spendDate,
           amount: amt,
-          paid_by: 'joint',
+          paid_by: selectedPaidBy,
           note,
         },
       },
@@ -2054,6 +2190,10 @@ function renderPersonal(m) {
                     <input class="fi num" id="pb-qa-amt" type="number" step="0.01" inputmode="decimal" placeholder="0.00" required style="width:94px;padding:8px 10px;font-size:13.5px;" />
                     <button class="btn btn-primary btn-sm" type="submit" style="padding:8px 12px;">Add</button>
                   </div>
+                  <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--ink2);margin-top:6px;cursor:pointer;">
+                    <input type="checkbox" id="pb-qa-oneoff" />
+                    <span>One-off (auto-clear next month)</span>
+                  </label>
                 </form>`
             : ''
           }
@@ -2063,15 +2203,20 @@ function renderPersonal(m) {
               .map((item) => {
                 const amt = Number(item.amount || 0);
                 const isCredit = amt < 0;
+                const isAutoPaid = Boolean(item.is_auto_paid);
                 return `
                       <div class="item-row" style="cursor:default;">
-                        <div class="item-chk ${item.is_paid ? 'on' : ''}" data-toggle-paid="${item.id}" title="Toggle done">✓</div>
+                        ${isAutoPaid
+                          ? '<div class="item-chk on auto" data-auto-paid="1" title="Auto-paid Direct Debit">DD</div>'
+                          : `<div class="item-chk ${item.is_paid ? 'on' : ''}" data-toggle-paid="${item.id}" title="Toggle done">✓</div>`
+                        }
                         <div class="item-main clickable" data-edit-item="${item.id}" title="Tap to edit details">
                           <div class="item-name">
                             <span>${esc(item.name)}</span>
                             <span class="badge">${esc(item.category)}</span>
                             ${isCredit ? '<span class="badge emerald">Credit / Pot</span>' : ''}
-                            ${item.is_paid ? '<span class="badge emerald">Finished</span>' : ''}
+                            ${item.is_one_off ? '<span class="badge gold">One-off</span>' : ''}
+                            ${isAutoPaid ? '<span class="badge emerald">Auto</span>' : item.is_paid ? '<span class="badge emerald">Finished</span>' : ''}
                           </div>
                           ${showActual
                     ? `<div class="item-sub" style="align-items:center;margin-top:4px;">
@@ -2123,7 +2268,8 @@ function renderPersonal(m) {
         </div>
         <div class="kv-box">
           <div class="kv-lbl">Joint Transfer (Auto)</div>
-          <div class="kv-val">${fmtMoney(p.transfer)}</div>
+          <div class="kv-val" data-live-transfer-${isA ? 'a' : 'b'}>${fmtMoney(p.netTransfer)}</div>
+          ${p.personalCardCredit ? `<div style="font-size:10.5px;color:var(--emerald);margin-top:2px;">incl. ${fmtMoney(-p.personalCardCredit)} card credit</div>` : ''}
         </div>
         <div class="kv-box">
           <div class="kv-lbl">Joint Bills Share</div>
@@ -2181,6 +2327,7 @@ function renderPersonal(m) {
     if (pbQuickMode === 'credit') amt = -amt;
     const sortOrder = state.items.filter((i) => i.scope === scope && i.section === 'personal_budgeted').length + 1;
     const startCycle = pbQuickWhen === 'next' ? m.nextCycleKey : '';
+    const isOneOff = Boolean($('pb-qa-oneoff')?.checked);
     await runMutation(
       {
         table: 'budget_items',
@@ -2194,6 +2341,7 @@ function renderPersonal(m) {
           amount: amt,
           sort_order: sortOrder,
           is_paid: false,
+          is_one_off: isOneOff,
           notes: '',
           start_cycle: startCycle,
         },
@@ -2372,12 +2520,21 @@ function renderHouseholdTab(m) {
       <div class="sec-hdr">
         <div>
           <div class="sec-title">Account &amp; Security</div>
-          <div class="sec-sub">Signed in as @${esc(state.profile?.username || '')}</div>
+          <div class="sec-sub">Signed in as @${esc(state.profile?.username || '')} · ${
+            state.user?.email && !state.user.email.endsWith('@users.reste.app')
+              ? esc(state.user.email)
+              : 'No recovery email set'
+          }</div>
         </div>
       </div>
       <div style="display:flex;flex-direction:column;gap:8px;">
         <button class="btn btn-full" id="force-update-btn" type="button">Check for App Update (v${APP_VERSION})</button>
         <button class="btn btn-full" id="join-other-hh-btn" type="button">Join Another Household with Code</button>
+        <button class="btn btn-full ${state.user?.email && !state.user.email.endsWith('@users.reste.app') ? '' : 'btn-gold'}" id="recovery-email-btn" type="button">${
+          state.user?.email && !state.user.email.endsWith('@users.reste.app')
+            ? 'Update Recovery Email'
+            : 'Add Recovery Email (for Password Reset)'
+        }</button>
         <button class="btn btn-full" id="change-pw-btn" type="button">Change Password</button>
         <button class="btn btn-danger btn-full" id="signout-btn" type="button">Sign Out</button>
       </div>
@@ -2480,6 +2637,7 @@ function renderHouseholdTab(m) {
     window.location.reload();
   });
   $('join-other-hh-btn')?.addEventListener('click', () => openJoinOtherModal());
+  $('recovery-email-btn')?.addEventListener('click', () => openRecoveryEmailModal());
   $('change-pw-btn')?.addEventListener('click', () => openChangePasswordModal());
   $('signout-btn')?.addEventListener('click', async () => {
     teardownRealtime();
@@ -2498,6 +2656,13 @@ function bindItemActions(containerId) {
       e.stopPropagation();
       const [scope, section] = btn.dataset.addSection.split('|');
       openItemModal({ scope, section });
+    })
+  );
+
+  root.querySelectorAll('[data-auto-paid]').forEach((chk) =>
+    chk.addEventListener('click', (e) => {
+      e.stopPropagation();
+      showToast('Auto-paid direct debit — tap item name to change');
     })
   );
 
@@ -2543,6 +2708,7 @@ function openItemModal(itemOrTemplate) {
   const isIncome = section === 'income';
   const isPrep = section === 'prepayment';
   const hasActual = ['debt', 'personal_budgeted', 'regular_expense'].includes(section);
+  const supportsAutoPaid = ['regular_expense', 'prepayment', 'debt', 'personal_bill', 'savings'].includes(section);
   const cats = isIncome ? getIncomeCategories() : getExpenseCategories();
 
   const titles = {
@@ -2614,7 +2780,11 @@ function openItemModal(itemOrTemplate) {
                   </select>
                 </div>
               </div>
-              <div class="sec-sub" id="im-prep-preview" style="margin-bottom:12px;"></div>`
+              <div class="sec-sub" id="im-prep-preview" style="margin-bottom:12px;"></div>
+              <div class="fg">
+                <label class="fl" for="im-due-date">Next Renewal / Due Date (optional)</label>
+                <input class="fi" id="im-due-date" type="date" value="${esc(itemOrTemplate.due_date || '')}" />
+              </div>`
           : `<div class="frow">
                 <div class="fg">
                   <label class="fl" for="im-amt">Amount (${esc(h.currency)})</label>
@@ -2649,6 +2819,21 @@ function openItemModal(itemOrTemplate) {
         ${!isIncome
         ? `<div class="fg">
                 <label class="toggle-row">
+                  <span style="font-size:13.5px;font-weight:500;">One-off (this month only — auto-clears on payday)</span>
+                  <input id="im-one-off" type="checkbox" ${itemOrTemplate.is_one_off ? 'checked' : ''} />
+                </label>
+              </div>
+              ${supportsAutoPaid
+                ? `<div class="fg">
+                    <label class="toggle-row">
+                      <span style="font-size:13.5px;font-weight:500;">Auto-paid (Direct Debit — always settled)</span>
+                      <input id="im-auto-paid" type="checkbox" ${itemOrTemplate.is_auto_paid ? 'checked' : ''} />
+                    </label>
+                  </div>`
+                : ''
+              }
+              <div class="fg ${itemOrTemplate.is_auto_paid ? 'hidden' : ''}" id="im-paid-wrap">
+                <label class="toggle-row">
                   <span style="font-size:13.5px;font-weight:500;">Marked as Paid / Finished</span>
                   <input id="im-paid" type="checkbox" ${itemOrTemplate.is_paid ? 'checked' : ''} />
                 </label>
@@ -2674,14 +2859,31 @@ function openItemModal(itemOrTemplate) {
     const updatePrepPreview = () => {
       const prev = $('im-prep-preview');
       if (!prev) return;
-      const monthly = computeMonthlyAmount($('im-raw').value, $('im-freq').value);
-      prev.textContent = `Monthly equivalent: ${fmtMoney(monthly)} / month`;
+      const rawVal = Number($('im-raw').value || 0);
+      const freqVal = $('im-freq').value;
+      const dueVal = $('im-due-date')?.value || '';
+      const monthly = computeMonthlyAmount(rawVal, freqVal);
+      let txt = `Monthly equivalent: ${fmtMoney(monthly)} / month`;
+      if (dueVal) {
+        const target = computePrepaymentTarget({ raw_cost: rawVal, frequency: freqVal, due_date: dueVal });
+        if (target) {
+          txt += ` · Target saved now: ${fmtMoney(target.targetSaved)} (${target.countdownLabel})`;
+        }
+      }
+      prev.textContent = txt;
     };
     if (isPrep) {
       updatePrepPreview();
       $('im-raw').addEventListener('input', updatePrepPreview);
       $('im-freq').addEventListener('change', updatePrepPreview);
+      $('im-due-date')?.addEventListener('change', updatePrepPreview);
     }
+
+    $('im-auto-paid')?.addEventListener('change', (ev) => {
+      const auto = Boolean(ev.target.checked);
+      $('im-paid-wrap')?.classList.toggle('hidden', auto);
+      if (auto && $('im-paid')) $('im-paid').checked = true;
+    });
 
     $('im-cancel-btn').addEventListener('click', closeModal);
     $('im-delete-btn')?.addEventListener('click', async () => {
@@ -2699,7 +2901,9 @@ function openItemModal(itemOrTemplate) {
       if (!name) return;
       const category = $('im-cat').value;
       const notes = $('im-notes').value.trim();
-      const isPaid = $('im-paid') ? $('im-paid').checked : false;
+      const isOneOff = Boolean($('im-one-off')?.checked);
+      const isAutoPaid = Boolean($('im-auto-paid')?.checked);
+      const isPaid = isAutoPaid ? true : ($('im-paid') ? $('im-paid').checked : false);
       const customSplitRaw = $('im-split')?.value?.trim();
       const custom_split_a =
         customSplitRaw !== undefined && customSplitRaw !== '' ? Math.min(1, Math.max(0, Number(customSplitRaw) / 100)) : null;
@@ -2712,6 +2916,9 @@ function openItemModal(itemOrTemplate) {
         category,
         notes,
         is_paid: isPaid,
+        is_one_off: isOneOff,
+        is_auto_paid: isAutoPaid,
+        due_date: isPrep ? ($('im-due-date')?.value || null) : null,
         custom_split_a,
         start_cycle: selectedStartCycle,
       };
@@ -2752,13 +2959,24 @@ function openItemModal(itemOrTemplate) {
 }
 
 function openSpendModal(existingLog = null, presetPot = null) {
-  const pots = state.items.filter((i) => i.scope === 'joint' && i.section === 'budgeted_expense');
+  const h = state.household;
+  const pA = h.partner_a_name || 'Partner 1';
+  const pB = h.partner_b_name || 'Partner 2';
+  const pots = state.items.filter((i) => !i.archived_cycle && i.scope === 'joint' && i.section === 'budgeted_expense');
   if (!pots.length && !existingLog) {
     showToast('Create a budgeted pot in Joint first');
     return;
   }
   const isNew = !existingLog;
   const activePot = existingLog?.pot_name || presetPot || state.selectedLogPot || pots[0]?.name || '';
+  let selectedPaidBy = existingLog?.paid_by === 'partner_a' || existingLog?.paid_by === 'partner_b'
+    ? existingLog.paid_by
+    : 'joint';
+
+  const renderNoteChips = (potName) =>
+    getSpendNotePresets(potName)
+      .map((n) => `<button type="button" class="chip chip-sm" data-sm-note-chip="${esc(n)}">${esc(n)}</button>`)
+      .join('');
 
   openModal(isNew ? 'Log Spend' : 'Edit Receipt', (body) => {
     body.innerHTML = `
@@ -2771,7 +2989,7 @@ function openSpendModal(existingLog = null, presetPot = null) {
         </div>
         <div class="frow">
           <div class="fg">
-            <label class="fl" for="sm-amt">Amount (${esc(state.household.currency)})</label>
+            <label class="fl" for="sm-amt">Amount (${esc(h.currency)})</label>
             ${signedAmtInputHtml({ id: 'sm-amt', val: existingLog ? Number(existingLog.amount) : '', required: true })}
           </div>
           <div class="fg">
@@ -2780,8 +2998,19 @@ function openSpendModal(existingLog = null, presetPot = null) {
           </div>
         </div>
         <div class="fg">
+          <div class="fl">Paid From</div>
+          <div class="seg-tabs" style="margin-bottom:0;padding:3px;">
+            <button type="button" class="seg-tab ${selectedPaidBy === 'joint' ? 'on' : ''}" data-sm-paidby="joint" style="padding:6px 8px;font-size:12px;">Joint Card</button>
+            <button type="button" class="seg-tab ${selectedPaidBy === 'partner_a' ? 'on' : ''}" data-sm-paidby="partner_a" style="padding:6px 8px;font-size:12px;">${esc(pA)}</button>
+            <button type="button" class="seg-tab ${selectedPaidBy === 'partner_b' ? 'on' : ''}" data-sm-paidby="partner_b" style="padding:6px 8px;font-size:12px;">${esc(pB)}</button>
+          </div>
+        </div>
+        <div class="fg">
           <label class="fl" for="sm-note">Note (optional)</label>
-          <input class="fi" id="sm-note" type="text" value="${esc(existingLog?.note || '')}" placeholder="e.g. Tesco, Shell" />
+          <input class="fi" id="sm-note" type="text" value="${esc(existingLog?.note || '')}" placeholder="e.g. Weekly shop" />
+          <div class="chip-strip note-chips" id="sm-note-chips">
+            ${renderNoteChips(activePot)}
+          </div>
         </div>
         <div class="sheet-actions">
           ${!isNew ? '<button class="btn btn-danger" id="sm-del" type="button" style="margin-right:auto;">Delete</button>' : ''}
@@ -2790,6 +3019,37 @@ function openSpendModal(existingLog = null, presetPot = null) {
         </div>
       </form>
     `;
+
+    const bindModalNoteChips = () => {
+      const inp = $('sm-note');
+      body.querySelectorAll('[data-sm-note-chip]').forEach((b) => {
+        b.classList.toggle('on', inp?.value.trim().toLowerCase() === b.dataset.smNoteChip.toLowerCase());
+        b.addEventListener('click', () => {
+          if (!inp) return;
+          const val = b.dataset.smNoteChip;
+          inp.value = inp.value.trim().toLowerCase() === val.toLowerCase() ? '' : val;
+          body.querySelectorAll('[data-sm-note-chip]').forEach((other) =>
+            other.classList.toggle('on', inp.value.trim().toLowerCase() === other.dataset.smNoteChip.toLowerCase())
+          );
+        });
+      });
+    };
+    bindModalNoteChips();
+
+    $('sm-pot').addEventListener('change', (ev) => {
+      const wrap = $('sm-note-chips');
+      if (wrap) {
+        wrap.innerHTML = renderNoteChips(ev.target.value);
+        bindModalNoteChips();
+      }
+    });
+
+    body.querySelectorAll('[data-sm-paidby]').forEach((b) =>
+      b.addEventListener('click', () => {
+        selectedPaidBy = b.dataset.smPaidby;
+        body.querySelectorAll('[data-sm-paidby]').forEach((other) => other.classList.toggle('on', other === b));
+      })
+    );
 
     bindSignedAmtInputs(body);
     $('sm-cancel').addEventListener('click', closeModal);
@@ -2807,7 +3067,6 @@ function openSpendModal(existingLog = null, presetPot = null) {
 
     $('spend-modal-form').addEventListener('submit', async (e) => {
       e.preventDefault();
-      const h = state.household;
       const potName = $('sm-pot').value;
       const amt = readSignedAmt('sm-amt', NaN);
       const spendDate = $('sm-date').value || todayISO();
@@ -2827,7 +3086,7 @@ function openSpendModal(existingLog = null, presetPot = null) {
         month_key: monthKey,
         spend_date: spendDate,
         amount: amt,
-        paid_by: 'joint',
+        paid_by: selectedPaidBy,
         note,
       };
       if (isNew) {
@@ -3175,6 +3434,47 @@ function openJoinOtherModal() {
   });
 }
 
+function openRecoveryEmailModal() {
+  const curEmail = state.user?.email && !state.user.email.endsWith('@users.reste.app') ? state.user.email : '';
+  openModal('Recovery Email', (body) => {
+    body.innerHTML = `
+      <form id="rem-form">
+        <div class="sec-sub" style="margin-bottom:12px;">
+          Add a real email address so you can use <strong>Forgot password?</strong> if you ever get signed out. You'll receive a one-time confirmation link from Supabase.
+        </div>
+        <div class="fg">
+          <label class="fl" for="rem-email">Email Address</label>
+          <input class="fi" id="rem-email" type="email" value="${esc(curEmail)}" placeholder="e.g. you@example.com" required />
+        </div>
+        <div class="sheet-actions">
+          <button class="btn" id="rem-cancel" type="button">Cancel</button>
+          <button class="btn btn-primary" id="rem-save" type="submit">Send Confirmation Link</button>
+        </div>
+      </form>
+    `;
+    $('rem-cancel').addEventListener('click', closeModal);
+    $('rem-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const nextEmail = $('rem-email').value.trim().toLowerCase();
+      if (!nextEmail || !nextEmail.includes('@')) return showToast('Enter a valid email address');
+      const saveBtn = $('rem-save');
+      saveBtn.disabled = true;
+      try {
+        const redirectTo = `${window.location.origin}${window.location.pathname}`;
+        const { error } = await sb.auth.updateUser({ email: nextEmail }, { emailRedirectTo: redirectTo });
+        if (error) throw error;
+        await sb.from('profiles').update({ email: nextEmail }).eq('id', state.user.id);
+        closeModal();
+        showToast('Check your inbox to confirm your recovery email');
+      } catch (err) {
+        showToast(err?.message || 'Could not update recovery email');
+      } finally {
+        saveBtn.disabled = false;
+      }
+    });
+  });
+}
+
 function openChangePasswordModal() {
   openModal('Change Password', (body) => {
     body.innerHTML = `
@@ -3189,7 +3489,7 @@ function openChangePasswordModal() {
         </div>
         <div class="sheet-actions">
           <button class="btn" id="cpw-cancel" type="button">Cancel</button>
-          <button class="btn btn-primary" type="submit">Update Password</button>
+          <button class="btn btn-primary" id="cpw-save" type="submit">Update Password</button>
         </div>
       </form>
     `;
@@ -3198,15 +3498,24 @@ function openChangePasswordModal() {
       e.preventDefault();
       const curr = $('cpw-cur').value;
       const next = $('cpw-new').value;
-      const { error: reauthErr } = await sb.auth.signInWithPassword({
-        email: state.user.email,
-        password: curr,
-      });
-      if (reauthErr) return showToast('Current password is incorrect');
-      const { error } = await sb.auth.updateUser({ password: next });
-      if (error) return showToast(error.message);
-      closeModal();
-      showToast('Password updated');
+      const saveBtn = $('cpw-save');
+      saveBtn.disabled = true;
+      try {
+        await assertPasswordSafe(next);
+        const { error: reauthErr } = await sb.auth.signInWithPassword({
+          email: state.user.email,
+          password: curr,
+        });
+        if (reauthErr) return showToast('Current password is incorrect');
+        const { error } = await sb.auth.updateUser({ password: next });
+        if (error) return showToast(error.message);
+        closeModal();
+        showToast('Password updated');
+      } catch (err) {
+        showToast(err?.message || 'Could not update password');
+      } finally {
+        saveBtn.disabled = false;
+      }
     });
   });
 }
@@ -3247,7 +3556,7 @@ function exportJSON(model) {
 function exportCSV(model) {
   const myScope = getMyPersonalScope();
   const myPartner = myScope === 'partner_b' ? model.partnerB : model.partnerA;
-  const rows = [['Scope', 'Section', 'Name', 'Category', 'Amount', 'Partner A', 'Partner B', 'Raw Cost', 'Frequency', 'Actual', 'Paid']];
+  const rows = [['Scope', 'Section', 'Name', 'Category', 'Amount', 'Partner A', 'Partner B', 'Raw Cost', 'Frequency', 'Actual', 'Paid', 'One-Off', 'Auto-Paid', 'Due Date']];
   state.items
     .filter((i) => i.scope === 'joint' || i.scope === myScope)
     .forEach((i) => {
@@ -3263,6 +3572,9 @@ function exportCSV(model) {
         i.frequency || 'monthly',
         i.actual_amount ?? '',
         i.is_paid ? 'Yes' : 'No',
+        i.is_one_off ? 'Yes' : 'No',
+        i.is_auto_paid ? 'Yes' : 'No',
+        i.due_date || '',
       ]);
     });
   rows.push([]);
@@ -3294,33 +3606,55 @@ function bindGlobalEvents() {
   const setAuthMode = (mode) => {
     state.authMode = mode;
     const isSignup = mode === 'signup';
-    $('auth-tab-login').classList.toggle('on', !isSignup);
+    const isReset = mode === 'reset';
+    $('auth-tab-login').classList.toggle('on', mode === 'login');
     $('auth-tab-signup').classList.toggle('on', isSignup);
     $('signup-name-group').classList.toggle('hidden', !isSignup);
     $('signup-confirm-group').classList.toggle('hidden', !isSignup);
-    $('auth-submit-btn').textContent = isSignup ? 'Create account' : 'Sign in';
+    $('auth-password-group').classList.toggle('hidden', isReset);
+    $('auth-forgot-row').classList.toggle('hidden', mode !== 'login');
+    $('auth-back-login-btn').classList.toggle('hidden', !isReset);
+    $('auth-password').required = !isReset;
+    $('auth-ident-label').textContent = isReset ? 'Account Email' : 'Username or Email';
+    $('auth-ident').placeholder = isReset ? 'e.g. alex@example.com' : 'e.g. alex or alex@example.com';
+    $('auth-submit-btn').textContent = isReset ? 'Send Reset Link' : isSignup ? 'Create account' : 'Sign in';
     $('auth-password').setAttribute('autocomplete', isSignup ? 'new-password' : 'current-password');
     setBanner('auth-msg', '');
   };
   $('auth-tab-login').addEventListener('click', () => setAuthMode('login'));
   $('auth-tab-signup').addEventListener('click', () => setAuthMode('signup'));
+  $('auth-forgot-btn').addEventListener('click', () => setAuthMode('reset'));
+  $('auth-back-login-btn').addEventListener('click', () => setAuthMode('login'));
 
   $('auth-form').addEventListener('submit', async (e) => {
     e.preventDefault();
     setBanner('auth-msg', '');
     const btn = $('auth-submit-btn');
     const ident = $('auth-ident').value.trim();
-    const password = $('auth-password').value;
-    const email = toAuthEmail(ident);
-    if (!email) return setBanner('auth-msg', 'Please enter a valid username or email.');
 
     btn.disabled = true;
     try {
+      if (state.authMode === 'reset') {
+        if (!ident.includes('@')) {
+          throw new Error('Password reset requires the email address linked to your account. Username-only accounts can add a recovery email in Household → Account & Security.');
+        }
+        const redirectTo = `${window.location.origin}${window.location.pathname}`;
+        const { error } = await sb.auth.resetPasswordForEmail(ident.toLowerCase(), { redirectTo });
+        if (error) throw error;
+        setBanner('auth-msg', 'Reset link sent! Check your email inbox (and spam folder) and tap the link to set a new password.', 'ok');
+        return;
+      }
+
+      const password = $('auth-password').value;
+      const email = toAuthEmail(ident);
+      if (!email) throw new Error('Please enter a valid username or email.');
+
       if (state.authMode === 'signup') {
         const confirmPw = $('auth-password-confirm').value;
         if (password !== confirmPw) {
           throw new Error('Passwords do not match.');
         }
+        await assertPasswordSafe(password);
         const displayName = $('auth-display-name').value.trim() || ident.split('@')[0];
         const username = ident.includes('@') ? ident.split('@')[0] : ident;
         const { data, error } = await sb.auth.signUp({
@@ -3349,6 +3683,36 @@ function bindGlobalEvents() {
     } finally {
       btn.disabled = false;
     }
+  });
+
+  $('recovery-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    setBanner('recovery-msg', '');
+    const btn = $('recovery-submit-btn');
+    const nextPw = $('recovery-password').value;
+    const confirmPw = $('recovery-password-confirm').value;
+    btn.disabled = true;
+    try {
+      if (nextPw.length < 6) throw new Error('Password must be at least 6 characters.');
+      if (nextPw !== confirmPw) throw new Error('Passwords do not match.');
+      await assertPasswordSafe(nextPw);
+      const { error } = await sb.auth.updateUser({ password: nextPw });
+      if (error) throw error;
+      state.passwordRecovery = false;
+      window.history.replaceState(null, '', window.location.pathname);
+      showToast('Password updated — signed in');
+      await loadProfileAndHousehold();
+    } catch (err) {
+      setBanner('recovery-msg', err?.message || 'Could not update password.');
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $('recovery-cancel-btn')?.addEventListener('click', async () => {
+    state.passwordRecovery = false;
+    window.history.replaceState(null, '', window.location.pathname);
+    await loadProfileAndHousehold();
   });
 
   $('create-household-form').addEventListener('submit', async (e) => {
@@ -3405,9 +3769,15 @@ function bindGlobalEvents() {
     await loadProfileAndHousehold();
   });
 
-  sb.auth.onAuthStateChange((_event, session) => {
+  sb.auth.onAuthStateChange((event, session) => {
     if (session?.access_token) {
       sb.realtime.setAuth(session.access_token);
+    }
+    if (event === 'PASSWORD_RECOVERY') {
+      state.passwordRecovery = true;
+      state.user = session?.user || null;
+      teardownRealtime();
+      showView('recovery');
     }
   });
 
@@ -3431,6 +3801,10 @@ function bindGlobalEvents() {
       scheduleRefresh();
     }
   });
+}
+
+if ((window.location.hash || '').includes('type=recovery') || (window.location.search || '').includes('type=recovery')) {
+  state.passwordRecovery = true;
 }
 
 applyDarkMode();

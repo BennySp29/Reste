@@ -1004,6 +1004,57 @@ body.dark .badge.gold {
   border-color: var(--gold);
 }
 
+.auth-aux-row {
+  display: flex;
+  justify-content: flex-end;
+  margin: -6px 0 12px;
+}
+
+.link-btn {
+  border: none;
+  background: none;
+  color: var(--emerald);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 2px 0;
+  font-family: inherit;
+}
+
+body.dark .link-btn {
+  color: #5cc4a8;
+}
+
+.item-chk.auto {
+  background: var(--emerald-p);
+  border-color: var(--emerald);
+  color: var(--emerald);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  border-style: dashed;
+}
+
+.note-chips {
+  margin: 6px 0 0;
+  padding-bottom: 2px;
+}
+
+.chip-sm {
+  padding: 4px 10px;
+  font-size: 11.5px;
+}
+
+.prep-target {
+  color: var(--emerald);
+  font-weight: 600;
+}
+
+.prep-overdue {
+  color: var(--red);
+  font-weight: 600;
+}
+
 .summary-strip-3 {
   display: grid;
   grid-template-columns: repeat(3, 1fr);

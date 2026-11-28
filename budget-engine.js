@@ -202,6 +202,46 @@ export function computeMonthlyAmount(rawCost, frequency) {
   }
 }
 
+export function computePrepaymentTarget(item, now = new Date()) {
+  const m = String(item?.due_date || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return null;
+  const due = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const daysUntil = Math.round((due - today) / 86400000);
+  const periodMap = {
+    monthly: 1,
+    bi_monthly: 2,
+    quarterly: 3,
+    six_monthly: 6,
+    annually: 12,
+    four_weekly: 12 / 13,
+    weekly: 12 / 52,
+  };
+  const periodMonths = periodMap[item?.frequency || 'monthly'] || 1;
+  const rawCost =
+    item?.raw_cost !== null && item?.raw_cost !== undefined ? Number(item.raw_cost) : Number(item?.amount || 0);
+  const monthsLeft = Math.max(0, daysUntil / 30.4375);
+  const progress = daysUntil <= 0 ? 1 : Math.min(1, Math.max(0, 1 - monthsLeft / periodMonths));
+  const targetSaved = Number((rawCost * progress).toFixed(2));
+  const monthsShort = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const dueLabel = `${Number(m[3])} ${monthsShort[Number(m[2]) - 1]} ${m[1]}`;
+  let countdownLabel;
+  if (daysUntil < 0) countdownLabel = 'Overdue';
+  else if (daysUntil === 0) countdownLabel = 'Due today';
+  else if (daysUntil < 45) countdownLabel = `${daysUntil}d`;
+  else countdownLabel = `${Math.max(1, Math.round(daysUntil / 30.4375))}m`;
+  return {
+    dueISO: item.due_date,
+    dueLabel,
+    daysUntil,
+    isOverdue: daysUntil < 0,
+    rawCost,
+    targetSaved,
+    progressPct: Math.round(progress * 100),
+    countdownLabel,
+  };
+}
+
 export function getEffectiveSplitA(household, items) {
   const incomes = items.filter((i) => i.scope === 'joint' && i.section === 'income');
   const partnerAIncome = incomes.reduce((s, i) => s + Number(i.partner_a_amount || 0), 0);
@@ -408,21 +448,50 @@ export function computeBudgetModel(household, items, spendLogs, activeMonth) {
   const nextCycleKey = getNextCycleKey(activeCycleKey);
   const nextCycleRange = getCycleRange(nextCycleKey, paydayDay);
 
+  const liveItems = list.filter((i) => !i.archived_cycle);
   const activeItems = activeCycleKey
-    ? list.filter((i) => !i.start_cycle || i.start_cycle <= activeCycleKey)
-    : list;
+    ? liveItems.filter((i) => !i.start_cycle || i.start_cycle <= activeCycleKey)
+    : liveItems;
   const upcomingItems = activeCycleKey
-    ? list.filter((i) => i.start_cycle && i.start_cycle > activeCycleKey)
+    ? liveItems.filter((i) => i.start_cycle && i.start_cycle > activeCycleKey)
     : [];
 
+  const monthLogs = activeCycleKey
+    ? logs.filter((l) => {
+      const key = l.spend_date ? getCycleKeyForDate(l.spend_date, paydayDay) : l.month_key;
+      return key === activeCycleKey;
+    })
+    : logs;
+
   const snap = computeBudgetSnapshot(h, activeItems);
+  const personalCardCreditA = monthLogs
+    .filter((l) => l.paid_by === 'partner_a')
+    .reduce((s, l) => s + Number(l.amount || 0), 0);
+  const personalCardCreditB = monthLogs
+    .filter((l) => l.paid_by === 'partner_b')
+    .reduce((s, l) => s + Number(l.amount || 0), 0);
+
+  snap.personalCardCreditA = personalCardCreditA;
+  snap.personalCardCreditB = personalCardCreditB;
+  snap.netTransferA = snap.transferA - personalCardCreditA;
+  snap.netTransferB = snap.transferB - personalCardCreditB;
+  snap.partnerA.personalCardCredit = personalCardCreditA;
+  snap.partnerB.personalCardCredit = personalCardCreditB;
+  snap.partnerA.netTransfer = snap.netTransferA;
+  snap.partnerB.netTransfer = snap.netTransferB;
+
   const upcomingJointItems = upcomingItems.filter((i) => i.scope === 'joint');
   snap.partnerA.upcomingItems = upcomingItems.filter((i) => i.scope === 'partner_a');
   snap.partnerB.upcomingItems = upcomingItems.filter((i) => i.scope === 'partner_b');
 
+  const endingOneOffItems = activeItems.filter((i) => i.is_one_off);
   let nextMonthPreview = null;
-  if (upcomingItems.length && nextCycleKey) {
-    const nextList = list.filter((i) => !i.start_cycle || i.start_cycle <= nextCycleKey);
+  if ((upcomingItems.length || endingOneOffItems.length) && nextCycleKey) {
+    const nextList = liveItems.filter((i) => {
+      const isFuture = Boolean(i.start_cycle && activeCycleKey && i.start_cycle > activeCycleKey);
+      if (isFuture) return i.start_cycle <= nextCycleKey;
+      return !i.is_one_off;
+    });
     const nextSnap = computeBudgetSnapshot(h, nextList);
     nextMonthPreview = {
       cycleKey: nextCycleKey,
@@ -433,15 +502,9 @@ export function computeBudgetModel(household, items, spendLogs, activeMonth) {
       jointDisposable: nextSnap.jointDisposable,
       partnerADisposable: nextSnap.partnerA.disposable,
       partnerBDisposable: nextSnap.partnerB.disposable,
+      endingOneOffCount: endingOneOffItems.length,
     };
   }
-
-  const monthLogs = activeCycleKey
-    ? logs.filter((l) => {
-        const key = l.spend_date ? getCycleKeyForDate(l.spend_date, paydayDay) : l.month_key;
-        return key === activeCycleKey;
-      })
-    : logs;
   const potActuals = {};
   monthLogs.forEach((l) => {
     const key = l.pot_name || 'Other';
@@ -486,7 +549,7 @@ export function buildArchiveAndInsights(household, items, spendLogs, snapshots, 
   const logs = Array.isArray(spendLogs) ? spendLogs : [];
   const snaps = Array.isArray(snapshots) ? snapshots : [];
   const paydayDay = clampPayday(h.payday_day ?? 1);
-  const pots = list.filter((i) => i.scope === 'joint' && i.section === 'budgeted_expense');
+  const pots = list.filter((i) => !i.archived_cycle && i.scope === 'joint' && i.section === 'budgeted_expense');
 
   const snapByKey = {};
   snaps.forEach((s) => {

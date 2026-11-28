@@ -20,7 +20,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@500;700&family=Playfair+Display:ital,wght@0,600;0,700;1,600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=13" />
+  <link rel="stylesheet" href="./styles.css?v=14" />
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 </head>
 <body>
@@ -82,13 +82,17 @@
             </div>
 
             <div class="fg">
-              <label class="fl" for="auth-ident">Username or Email</label>
+              <label class="fl" for="auth-ident" id="auth-ident-label">Username or Email</label>
               <input class="fi" id="auth-ident" type="text" placeholder="e.g. alex or alex@example.com" autocomplete="username" required />
             </div>
 
-            <div class="fg">
+            <div class="fg" id="auth-password-group">
               <label class="fl" for="auth-password">Password</label>
               <input class="fi" id="auth-password" type="password" placeholder="At least 6 characters" autocomplete="current-password" minlength="6" required />
+            </div>
+
+            <div class="auth-aux-row" id="auth-forgot-row">
+              <button type="button" class="link-btn" id="auth-forgot-btn">Forgot password?</button>
             </div>
 
             <div class="fg hidden" id="signup-confirm-group">
@@ -97,6 +101,32 @@
             </div>
 
             <button class="btn btn-primary btn-full" id="auth-submit-btn" type="submit">Sign in</button>
+            <button class="btn btn-full hidden" id="auth-back-login-btn" type="button" style="margin-top:8px;">Back to Sign in</button>
+          </form>
+        </div>
+      </section>
+
+      <!-- Password Recovery Gate -->
+      <section id="view-recovery" class="gate-wrap hidden">
+        <div class="gate-hero">
+          <img src="./icon-192.png" alt="Reste logo" class="gate-logo" />
+          <div class="gate-title">Set New Password</div>
+          <div class="gate-sub">Choose a strong new password for your Reste account.</div>
+        </div>
+
+        <div class="card">
+          <div id="recovery-msg" class="hidden"></div>
+          <form id="recovery-form">
+            <div class="fg">
+              <label class="fl" for="recovery-password">New Password</label>
+              <input class="fi" id="recovery-password" type="password" placeholder="At least 6 characters" autocomplete="new-password" minlength="6" required />
+            </div>
+            <div class="fg">
+              <label class="fl" for="recovery-password-confirm">Confirm New Password</label>
+              <input class="fi" id="recovery-password-confirm" type="password" placeholder="Re-enter new password" autocomplete="new-password" minlength="6" required />
+            </div>
+            <button class="btn btn-primary btn-full" id="recovery-submit-btn" type="submit">Save New Password</button>
+            <button class="btn btn-full" id="recovery-cancel-btn" type="button" style="margin-top:8px;">Cancel</button>
           </form>
         </div>
       </section>
@@ -219,6 +249,6 @@
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-  <script type="module" src="./app.js?v=13"></script>
+  <script type="module" src="./app.js?v=14"></script>
 </body>
 </html>

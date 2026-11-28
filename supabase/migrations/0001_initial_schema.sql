@@ -102,6 +102,10 @@ CREATE TABLE IF NOT EXISTS public.budget_items (
     custom_split_a NUMERIC(6, 4),
     paid_by TEXT NOT NULL DEFAULT '',
     is_paid BOOLEAN NOT NULL DEFAULT FALSE,
+    is_one_off BOOLEAN NOT NULL DEFAULT FALSE,
+    is_auto_paid BOOLEAN NOT NULL DEFAULT FALSE,
+    due_date DATE,
+    archived_cycle TEXT NOT NULL DEFAULT '',
     notes TEXT NOT NULL DEFAULT '',
     start_cycle TEXT NOT NULL DEFAULT '',
     sort_order INTEGER NOT NULL DEFAULT 0,
@@ -668,6 +672,9 @@ BEGIN
 END;
 $$;
 
+REVOKE EXECUTE ON FUNCTION public.create_household_rpc(TEXT, TEXT, TEXT, TEXT, TEXT, JSONB, JSONB) FROM PUBLIC, anon;
+REVOKE EXECUTE ON FUNCTION public.join_household_rpc(TEXT, TEXT) FROM PUBLIC, anon;
+REVOKE EXECUTE ON FUNCTION public.regenerate_invite_code_rpc(UUID) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.create_household_rpc(TEXT, TEXT, TEXT, TEXT, TEXT, JSONB, JSONB) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.join_household_rpc(TEXT, TEXT) TO authenticated;
 GRANT EXECUTE ON FUNCTION public.regenerate_invite_code_rpc(UUID) TO authenticated;
@@ -737,6 +744,7 @@ BEGIN
          WHERE household_id = p_household_id
            AND scope = 'joint'
            AND section = 'budgeted_expense'
+           AND COALESCE(archived_cycle, '') = ''
            AND (COALESCE(start_cycle, '') = '' OR start_cycle <= v_prev)
          ORDER BY sort_order, created_at
     LOOP
@@ -759,6 +767,7 @@ BEGIN
      WHERE household_id = p_household_id
        AND scope = 'joint'
        AND section IN ('regular_expense', 'budgeted_expense', 'prepayment')
+       AND COALESCE(archived_cycle, '') = ''
        AND (COALESCE(start_cycle, '') = '' OR start_cycle <= v_prev);
 
     INSERT INTO public.monthly_snapshots (household_id, month_key, label, pot_totals, summary_json)
@@ -793,6 +802,8 @@ BEGIN
                AND scope = 'joint'
                AND section IN ('regular_expense', 'prepayment')
                AND is_paid = FALSE
+               AND is_auto_paid = FALSE
+               AND COALESCE(archived_cycle, '') = ''
                AND amount > 0
                AND (COALESCE(start_cycle, '') = '' OR start_cycle <= v_prev);
         ELSE
@@ -806,6 +817,8 @@ BEGIN
                AND scope = v_scope
                AND section IN ('debt', 'personal_bill', 'savings', 'personal_budgeted')
                AND is_paid = FALSE
+               AND is_auto_paid = FALSE
+               AND COALESCE(archived_cycle, '') = ''
                AND amount > 0
                AND (COALESCE(start_cycle, '') = '' OR start_cycle <= v_prev);
         END IF;
@@ -822,18 +835,27 @@ BEGIN
     END LOOP;
 
     UPDATE public.budget_items
-       SET is_paid = FALSE,
+       SET archived_cycle = v_prev
+     WHERE household_id = p_household_id
+       AND is_one_off = TRUE
+       AND COALESCE(archived_cycle, '') = ''
+       AND (COALESCE(start_cycle, '') = '' OR start_cycle <= v_prev);
+
+    UPDATE public.budget_items
+       SET is_paid = is_auto_paid,
            actual_amount = CASE
                WHEN section IN ('debt', 'regular_expense') THEN NULL
                ELSE actual_amount
            END
      WHERE household_id = p_household_id
        AND section IN ('regular_expense', 'prepayment', 'debt', 'personal_bill', 'savings')
+       AND COALESCE(archived_cycle, '') = ''
        AND (COALESCE(start_cycle, '') = '' OR start_cycle <= v_prev);
 
     UPDATE public.budget_items
        SET start_cycle = ''
      WHERE household_id = p_household_id
+       AND COALESCE(archived_cycle, '') = ''
        AND start_cycle <> ''
        AND start_cycle <= p_current_cycle;
 
@@ -850,6 +872,7 @@ BEGIN
 END;
 $$;
 
+REVOKE EXECUTE ON FUNCTION public.perform_cycle_rollover_rpc(UUID, TEXT, TEXT) FROM PUBLIC, anon;
 GRANT EXECUTE ON FUNCTION public.perform_cycle_rollover_rpc(UUID, TEXT, TEXT) TO authenticated;
 
 -- 6. Realtime Publication & Replica Identity
