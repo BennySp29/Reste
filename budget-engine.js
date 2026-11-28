@@ -148,6 +148,13 @@ export function getCycleRange(cycleKey, paydayDay = 1) {
   return { cycleKey, startISO, endISO, shortLabel, fullLabel };
 }
 
+export function getNextCycleKey(cycleKey) {
+  const m = String(cycleKey || '').match(/^(\d{4})-(\d{2})$/);
+  if (!m) return '';
+  const [ny, nm] = addMonthsYM(Number(m[1]), Number(m[2]), 1);
+  return `${ny}-${pad2(nm)}`;
+}
+
 export function getCyclePace(cycleRange, now = new Date()) {
   const parseLocal = (iso) => {
     const m = String(iso || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
@@ -220,11 +227,7 @@ export function getEffectiveSplitA(household, items) {
   };
 }
 
-export function computeBudgetModel(household, items, spendLogs, activeMonth) {
-  const h = household || {};
-  const list = Array.isArray(items) ? items : [];
-  const logs = Array.isArray(spendLogs) ? spendLogs : [];
-
+function computeBudgetSnapshot(h, list) {
   const split = getEffectiveSplitA(h, list);
   const { activeA, activeB, suggestedA, suggestedB, partnerAIncome, partnerBIncome } = split;
 
@@ -354,40 +357,6 @@ export function computeBudgetModel(household, items, spendLogs, activeMonth) {
   const totalHouseholdExpenditure = jointExpenseSubtotal + partnerA.nonJointOutgoings + partnerB.nonJointOutgoings;
   const totalHouseholdDisposable = totalHouseholdIncome - totalHouseholdExpenditure;
 
-  const paydayDay = clampPayday(h.payday_day ?? 1);
-  const activeCycleKey = !activeMonth || activeMonth === 'current' ? resolveActiveCycleKey(h) : activeMonth;
-  const cycleRange = getCycleRange(activeCycleKey, paydayDay);
-  const cyclePace = getCyclePace(cycleRange);
-
-  const monthLogs = activeCycleKey
-    ? logs.filter((l) => {
-        const key = l.spend_date ? getCycleKeyForDate(l.spend_date, paydayDay) : l.month_key;
-        return key === activeCycleKey;
-      })
-    : logs;
-  const potActuals = {};
-  monthLogs.forEach((l) => {
-    const key = l.pot_name || 'Other';
-    potActuals[key] = (potActuals[key] || 0) + Number(l.amount || 0);
-  });
-
-  const potTrackers = budgetedExpenses.map((pot) => {
-    const budget = Number(pot.amount || 0);
-    const actual = Number(potActuals[pot.name] || 0);
-    const remaining = budget - actual;
-    const pct = budget > 0 ? Math.min(100, Math.max(0, (actual / budget) * 100)) : 0;
-    return {
-      id: pot.id,
-      name: pot.name,
-      category: pot.category,
-      budget,
-      actual,
-      remaining,
-      pct,
-      over: actual > budget,
-    };
-  });
-
   const jointDebtItems = regularExpenses.filter((i) => i.category === 'Debt Repayment');
   const jointDebtExpected = jointDebtItems.reduce((s, i) => s + Number(i.amount || 0), 0);
   const jointDebtActual = jointDebtItems.reduce((s, i) => s + Number(i.actual_amount || 0), 0);
@@ -398,10 +367,6 @@ export function computeBudgetModel(household, items, spendLogs, activeMonth) {
 
   return {
     split: { activeA, activeB, suggestedA, suggestedB },
-    paydayDay,
-    activeCycleKey,
-    cycleRange,
-    cyclePace,
     incomeItems,
     jointDirectIncome,
     partnerAIncome,
@@ -424,12 +389,94 @@ export function computeBudgetModel(household, items, spendLogs, activeMonth) {
     partnerB,
     totalHouseholdExpenditure,
     totalHouseholdDisposable,
-    monthLogs,
-    potTrackers,
     jointDebtItems,
     jointDebtExpected,
     jointDebtActual,
     categoriesSorted,
+  };
+}
+
+export function computeBudgetModel(household, items, spendLogs, activeMonth) {
+  const h = household || {};
+  const list = Array.isArray(items) ? items : [];
+  const logs = Array.isArray(spendLogs) ? spendLogs : [];
+
+  const paydayDay = clampPayday(h.payday_day ?? 1);
+  const activeCycleKey = !activeMonth || activeMonth === 'current' ? resolveActiveCycleKey(h) : activeMonth;
+  const cycleRange = getCycleRange(activeCycleKey, paydayDay);
+  const cyclePace = getCyclePace(cycleRange);
+  const nextCycleKey = getNextCycleKey(activeCycleKey);
+  const nextCycleRange = getCycleRange(nextCycleKey, paydayDay);
+
+  const activeItems = activeCycleKey
+    ? list.filter((i) => !i.start_cycle || i.start_cycle <= activeCycleKey)
+    : list;
+  const upcomingItems = activeCycleKey
+    ? list.filter((i) => i.start_cycle && i.start_cycle > activeCycleKey)
+    : [];
+
+  const snap = computeBudgetSnapshot(h, activeItems);
+  const upcomingJointItems = upcomingItems.filter((i) => i.scope === 'joint');
+  snap.partnerA.upcomingItems = upcomingItems.filter((i) => i.scope === 'partner_a');
+  snap.partnerB.upcomingItems = upcomingItems.filter((i) => i.scope === 'partner_b');
+
+  let nextMonthPreview = null;
+  if (upcomingItems.length && nextCycleKey) {
+    const nextList = list.filter((i) => !i.start_cycle || i.start_cycle <= nextCycleKey);
+    const nextSnap = computeBudgetSnapshot(h, nextList);
+    nextMonthPreview = {
+      cycleKey: nextCycleKey,
+      cycleRange: nextCycleRange,
+      jointExpenseSubtotal: nextSnap.jointExpenseSubtotal,
+      transferA: nextSnap.transferA,
+      transferB: nextSnap.transferB,
+      jointDisposable: nextSnap.jointDisposable,
+      partnerADisposable: nextSnap.partnerA.disposable,
+      partnerBDisposable: nextSnap.partnerB.disposable,
+    };
+  }
+
+  const monthLogs = activeCycleKey
+    ? logs.filter((l) => {
+        const key = l.spend_date ? getCycleKeyForDate(l.spend_date, paydayDay) : l.month_key;
+        return key === activeCycleKey;
+      })
+    : logs;
+  const potActuals = {};
+  monthLogs.forEach((l) => {
+    const key = l.pot_name || 'Other';
+    potActuals[key] = (potActuals[key] || 0) + Number(l.amount || 0);
+  });
+
+  const potTrackers = snap.budgetedExpenses.map((pot) => {
+    const budget = Number(pot.amount || 0);
+    const actual = Number(potActuals[pot.name] || 0);
+    const remaining = budget - actual;
+    const pct = budget > 0 ? Math.min(100, Math.max(0, (actual / budget) * 100)) : 0;
+    return {
+      id: pot.id,
+      name: pot.name,
+      category: pot.category,
+      budget,
+      actual,
+      remaining,
+      pct,
+      over: actual > budget,
+    };
+  });
+
+  return {
+    ...snap,
+    paydayDay,
+    activeCycleKey,
+    cycleRange,
+    cyclePace,
+    nextCycleKey,
+    nextCycleRange,
+    upcomingJointItems,
+    nextMonthPreview,
+    monthLogs,
+    potTrackers,
   };
 }
 

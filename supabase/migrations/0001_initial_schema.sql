@@ -103,6 +103,7 @@ CREATE TABLE IF NOT EXISTS public.budget_items (
     paid_by TEXT NOT NULL DEFAULT '',
     is_paid BOOLEAN NOT NULL DEFAULT FALSE,
     notes TEXT NOT NULL DEFAULT '',
+    start_cycle TEXT NOT NULL DEFAULT '',
     sort_order INTEGER NOT NULL DEFAULT 0,
     updated_by_name TEXT NOT NULL DEFAULT '',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -736,6 +737,7 @@ BEGIN
          WHERE household_id = p_household_id
            AND scope = 'joint'
            AND section = 'budgeted_expense'
+           AND (COALESCE(start_cycle, '') = '' OR start_cycle <= v_prev)
          ORDER BY sort_order, created_at
     LOOP
         SELECT COALESCE(sum(amount), 0)
@@ -756,7 +758,8 @@ BEGIN
       FROM public.budget_items
      WHERE household_id = p_household_id
        AND scope = 'joint'
-       AND section IN ('regular_expense', 'budgeted_expense', 'prepayment');
+       AND section IN ('regular_expense', 'budgeted_expense', 'prepayment')
+       AND (COALESCE(start_cycle, '') = '' OR start_cycle <= v_prev);
 
     INSERT INTO public.monthly_snapshots (household_id, month_key, label, pot_totals, summary_json)
     VALUES (
@@ -790,7 +793,8 @@ BEGIN
                AND scope = 'joint'
                AND section IN ('regular_expense', 'prepayment')
                AND is_paid = FALSE
-               AND amount > 0;
+               AND amount > 0
+               AND (COALESCE(start_cycle, '') = '' OR start_cycle <= v_prev);
         ELSE
             SELECT COALESCE(
                 jsonb_agg(jsonb_build_object('id', id, 'name', name, 'amount', amount, 'section', section) ORDER BY sort_order, created_at),
@@ -802,7 +806,8 @@ BEGIN
                AND scope = v_scope
                AND section IN ('debt', 'personal_bill', 'savings', 'personal_budgeted')
                AND is_paid = FALSE
-               AND amount > 0;
+               AND amount > 0
+               AND (COALESCE(start_cycle, '') = '' OR start_cycle <= v_prev);
         END IF;
 
         IF jsonb_array_length(v_unpaid) > 0 THEN
@@ -823,7 +828,14 @@ BEGIN
                ELSE actual_amount
            END
      WHERE household_id = p_household_id
-       AND section IN ('regular_expense', 'prepayment', 'debt', 'personal_bill', 'savings');
+       AND section IN ('regular_expense', 'prepayment', 'debt', 'personal_bill', 'savings')
+       AND (COALESCE(start_cycle, '') = '' OR start_cycle <= v_prev);
+
+    UPDATE public.budget_items
+       SET start_cycle = ''
+     WHERE household_id = p_household_id
+       AND start_cycle <> ''
+       AND start_cycle <= p_current_cycle;
 
     UPDATE public.households
        SET last_rollover_cycle = p_current_cycle,

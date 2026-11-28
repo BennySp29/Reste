@@ -290,15 +290,6 @@ body {
   animation: none;
 }
 
-.presence-pill {
-  font-size: 11px;
-  background: rgba(255, 255, 255, 0.16);
-  padding: 2px 8px;
-  border-radius: 999px;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
 /* Scrollable Content */
 .content {
   flex: 1;
@@ -952,19 +943,65 @@ body.dark .badge.gold {
 }
 
 .inline-sign-btn {
-  width: 26px;
+  min-width: 28px;
   height: 28px;
+  padding: 0 5px;
   border-radius: 7px;
   border: 1.5px solid var(--paper3);
   background: var(--paper2);
   color: var(--ink);
   font-weight: 700;
-  font-size: 13px;
+  font-size: 14px;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
+}
+
+.inline-sign-btn.neg {
+  background: var(--emerald-p);
+  border-color: var(--emerald);
+  color: var(--emerald);
+}
+
+.amt-input-group {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.amt-input-group .fi {
+  flex: 1;
+  min-width: 0;
+}
+
+.amt-sign-btn {
+  width: 42px;
+  border-radius: var(--rs);
+  border: 1.5px solid var(--paper3);
+  background: var(--paper2);
+  color: var(--ink);
+  font-size: 18px;
+  font-weight: 700;
+  font-family: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: background-color 0.15s, border-color 0.15s, color 0.15s;
+}
+
+.amt-sign-btn.neg {
+  background: var(--emerald-p);
+  border-color: var(--emerald);
+  color: var(--emerald);
+}
+
+.upcoming-card {
+  border-style: dashed;
+  border-color: var(--gold);
 }
 
 .summary-strip-3 {
