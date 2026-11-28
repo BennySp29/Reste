@@ -484,13 +484,14 @@ export function computeBudgetModel(household, items, spendLogs, activeMonth) {
   snap.partnerA.upcomingItems = upcomingItems.filter((i) => i.scope === 'partner_a');
   snap.partnerB.upcomingItems = upcomingItems.filter((i) => i.scope === 'partner_b');
 
-  const endingOneOffItems = activeItems.filter((i) => i.is_one_off);
+  const isEndingThisCycle = (i) => Boolean(i.is_one_off || i.section === 'personal_budgeted');
+  const endingOneOffItems = activeItems.filter(isEndingThisCycle);
   let nextMonthPreview = null;
   if ((upcomingItems.length || endingOneOffItems.length) && nextCycleKey) {
     const nextList = liveItems.filter((i) => {
       const isFuture = Boolean(i.start_cycle && activeCycleKey && i.start_cycle > activeCycleKey);
       if (isFuture) return i.start_cycle <= nextCycleKey;
-      return !i.is_one_off;
+      return !isEndingThisCycle(i);
     });
     const nextSnap = computeBudgetSnapshot(h, nextList);
     nextMonthPreview = {

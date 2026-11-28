@@ -837,7 +837,7 @@ BEGIN
     UPDATE public.budget_items
        SET archived_cycle = v_prev
      WHERE household_id = p_household_id
-       AND is_one_off = TRUE
+       AND (is_one_off = TRUE OR section = 'personal_budgeted')
        AND COALESCE(archived_cycle, '') = ''
        AND (COALESCE(start_cycle, '') = '' OR start_cycle <= v_prev);
 

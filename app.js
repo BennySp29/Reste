@@ -11,9 +11,9 @@ import {
   getCycleKeyForDate,
   getCycleRange,
   getNextCycleKey,
-} from './budget-engine.js?v=14';
+} from './budget-engine.js?v=15';
 
-const APP_VERSION = '2.4';
+const APP_VERSION = '2.4.1';
 
 const SUPABASE_URL = 'https://rpegjcnwtsjdbqrxxzrm.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_3QFbL-uHbTadq5eQpUdDiA_hTicgtOL';
@@ -1631,7 +1631,7 @@ function renderUpcomingCardHtml(title, cycleLabel, upcomingItems, footerLeft, fo
                         <div class="item-name">
                           <span>${esc(item.name)}</span>
                           <span class="badge gold">${esc(SECTION_LABELS[item.section] || item.section)}</span>
-                          ${item.is_one_off ? '<span class="badge">One-off</span>' : ''}
+                          ${item.is_one_off && item.section !== 'personal_budgeted' ? '<span class="badge">One-off</span>' : ''}
                           ${item.is_auto_paid ? '<span class="badge emerald">Auto</span>' : ''}
                         </div>
                         ${item.notes ? `<div class="item-sub">${esc(item.notes)}</div>` : ''}
@@ -2190,10 +2190,6 @@ function renderPersonal(m) {
                     <input class="fi num" id="pb-qa-amt" type="number" step="0.01" inputmode="decimal" placeholder="0.00" required style="width:94px;padding:8px 10px;font-size:13.5px;" />
                     <button class="btn btn-primary btn-sm" type="submit" style="padding:8px 12px;">Add</button>
                   </div>
-                  <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--ink2);margin-top:6px;cursor:pointer;">
-                    <input type="checkbox" id="pb-qa-oneoff" />
-                    <span>One-off (auto-clear next month)</span>
-                  </label>
                 </form>`
             : ''
           }
@@ -2215,7 +2211,7 @@ function renderPersonal(m) {
                             <span>${esc(item.name)}</span>
                             <span class="badge">${esc(item.category)}</span>
                             ${isCredit ? '<span class="badge emerald">Credit / Pot</span>' : ''}
-                            ${item.is_one_off ? '<span class="badge gold">One-off</span>' : ''}
+                            ${item.is_one_off && !isPB ? '<span class="badge gold">One-off</span>' : ''}
                             ${isAutoPaid ? '<span class="badge emerald">Auto</span>' : item.is_paid ? '<span class="badge emerald">Finished</span>' : ''}
                           </div>
                           ${showActual
@@ -2286,7 +2282,7 @@ function renderPersonal(m) {
       </div>
     </div>
 
-    ${renderSection('Personal Budgeted Items', 'Tap any amount to amend · Use Credit (−) for pots/reimbursements', 'personal_budgeted', p.budgeted, true)}
+    ${renderSection('Personal Budgeted Items', 'Auto-clears each month · Use Credit (−) for pots/reimbursements', 'personal_budgeted', p.budgeted, true)}
     ${renderSection('Debt Repayment', 'Personal credit cards & loans', 'debt', p.debts, true)}
     ${renderSection('Personal Bills', 'Direct debits, phone & subscriptions', 'personal_bill', p.bills, false)}
     ${renderSection('Savings & Investments', 'Monthly transfers & pots', 'savings', p.savings, false)}
@@ -2327,7 +2323,6 @@ function renderPersonal(m) {
     if (pbQuickMode === 'credit') amt = -amt;
     const sortOrder = state.items.filter((i) => i.scope === scope && i.section === 'personal_budgeted').length + 1;
     const startCycle = pbQuickWhen === 'next' ? m.nextCycleKey : '';
-    const isOneOff = Boolean($('pb-qa-oneoff')?.checked);
     await runMutation(
       {
         table: 'budget_items',
@@ -2341,7 +2336,7 @@ function renderPersonal(m) {
           amount: amt,
           sort_order: sortOrder,
           is_paid: false,
-          is_one_off: isOneOff,
+          is_one_off: true,
           notes: '',
           start_cycle: startCycle,
         },
@@ -2708,6 +2703,7 @@ function openItemModal(itemOrTemplate) {
   const isIncome = section === 'income';
   const isPrep = section === 'prepayment';
   const hasActual = ['debt', 'personal_budgeted', 'regular_expense'].includes(section);
+  const supportsOneOff = !isIncome && section !== 'personal_budgeted';
   const supportsAutoPaid = ['regular_expense', 'prepayment', 'debt', 'personal_bill', 'savings'].includes(section);
   const cats = isIncome ? getIncomeCategories() : getExpenseCategories();
 
@@ -2817,12 +2813,15 @@ function openItemModal(itemOrTemplate) {
           <input class="fi" id="im-notes" type="text" value="${esc(itemOrTemplate.notes || '')}" placeholder="Reference or due date" />
         </div>
         ${!isIncome
-        ? `<div class="fg">
-                <label class="toggle-row">
-                  <span style="font-size:13.5px;font-weight:500;">One-off (this month only — auto-clears on payday)</span>
-                  <input id="im-one-off" type="checkbox" ${itemOrTemplate.is_one_off ? 'checked' : ''} />
-                </label>
-              </div>
+        ? `${supportsOneOff
+                ? `<div class="fg">
+                    <label class="toggle-row">
+                      <span style="font-size:13.5px;font-weight:500;">One-off (this month only — auto-clears on payday)</span>
+                      <input id="im-one-off" type="checkbox" ${itemOrTemplate.is_one_off ? 'checked' : ''} />
+                    </label>
+                  </div>`
+                : ''
+              }
               ${supportsAutoPaid
                 ? `<div class="fg">
                     <label class="toggle-row">
@@ -2901,7 +2900,7 @@ function openItemModal(itemOrTemplate) {
       if (!name) return;
       const category = $('im-cat').value;
       const notes = $('im-notes').value.trim();
-      const isOneOff = Boolean($('im-one-off')?.checked);
+      const isOneOff = section === 'personal_budgeted' ? true : Boolean($('im-one-off')?.checked);
       const isAutoPaid = Boolean($('im-auto-paid')?.checked);
       const isPaid = isAutoPaid ? true : ($('im-paid') ? $('im-paid').checked : false);
       const customSplitRaw = $('im-split')?.value?.trim();
