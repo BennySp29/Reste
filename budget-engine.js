@@ -484,10 +484,10 @@ export function computeBudgetModel(household, items, spendLogs, activeMonth) {
   snap.partnerA.upcomingItems = upcomingItems.filter((i) => i.scope === 'partner_a');
   snap.partnerB.upcomingItems = upcomingItems.filter((i) => i.scope === 'partner_b');
 
-  const isEndingThisCycle = (i) => Boolean(i.is_one_off || i.section === 'personal_budgeted');
+  const isEndingThisCycle = (i) => i.section === 'personal_budgeted';
   const endingOneOffItems = activeItems.filter(isEndingThisCycle);
   let nextMonthPreview = null;
-  if ((upcomingItems.length || endingOneOffItems.length) && nextCycleKey) {
+  if (nextCycleKey) {
     const nextList = liveItems.filter((i) => {
       const isFuture = Boolean(i.start_cycle && activeCycleKey && i.start_cycle > activeCycleKey);
       if (isFuture) return i.start_cycle <= nextCycleKey;
@@ -497,12 +497,37 @@ export function computeBudgetModel(household, items, spendLogs, activeMonth) {
     nextMonthPreview = {
       cycleKey: nextCycleKey,
       cycleRange: nextCycleRange,
+      totalHouseholdIncome: nextSnap.totalHouseholdIncome,
       jointExpenseSubtotal: nextSnap.jointExpenseSubtotal,
+      jointAccountInflow: nextSnap.jointAccountInflow,
       transferA: nextSnap.transferA,
       transferB: nextSnap.transferB,
       jointDisposable: nextSnap.jointDisposable,
       partnerADisposable: nextSnap.partnerA.disposable,
       partnerBDisposable: nextSnap.partnerB.disposable,
+      partnerA: {
+        income: nextSnap.partnerA.income,
+        transfer: nextSnap.partnerA.transfer,
+        recurringOutgoings:
+          nextSnap.partnerA.debtExpected + nextSnap.partnerA.billsSubtotal + nextSnap.partnerA.savingsSubtotal,
+        budgetedExpected: nextSnap.partnerA.budgetedExpected,
+        totalExpenditure: nextSnap.partnerA.totalExpenditure,
+        disposable: nextSnap.partnerA.disposable,
+      },
+      partnerB: {
+        income: nextSnap.partnerB.income,
+        transfer: nextSnap.partnerB.transfer,
+        recurringOutgoings:
+          nextSnap.partnerB.debtExpected + nextSnap.partnerB.billsSubtotal + nextSnap.partnerB.savingsSubtotal,
+        budgetedExpected: nextSnap.partnerB.budgetedExpected,
+        totalExpenditure: nextSnap.partnerB.totalExpenditure,
+        disposable: nextSnap.partnerB.disposable,
+      },
+      startingJoint: upcomingJointItems.filter((i) => i.start_cycle <= nextCycleKey),
+      startingPersonalA: snap.partnerA.upcomingItems.filter((i) => i.start_cycle <= nextCycleKey),
+      startingPersonalB: snap.partnerB.upcomingItems.filter((i) => i.start_cycle <= nextCycleKey),
+      clearingPersonalA: activeItems.filter((i) => i.scope === 'partner_a' && i.section === 'personal_budgeted'),
+      clearingPersonalB: activeItems.filter((i) => i.scope === 'partner_b' && i.section === 'personal_budgeted'),
       endingOneOffCount: endingOneOffItems.length,
     };
   }

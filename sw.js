@@ -1,11 +1,11 @@
-const APP_VERSION = 'v15';
+const APP_VERSION = 'v16';
 const CACHE_NAME = `reste-shell-${APP_VERSION}`;
 const SHELL_ASSETS = [
   './',
   './index.html',
-  './styles.css?v=15',
-  './app.js?v=15',
-  './budget-engine.js?v=15',
+  './styles.css?v=16',
+  './app.js?v=16',
+  './budget-engine.js?v=16',
   './manifest.json',
   './icon.svg',
   './icon-192.png',

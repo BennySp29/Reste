@@ -1055,6 +1055,68 @@ body.dark .link-btn {
   font-weight: 600;
 }
 
+.hero-next-btn {
+  margin-top: 10px;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.08);
+  color: #faf7f0;
+  font-size: 12.5px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background-color 0.15s;
+}
+
+.hero-next-btn:active {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.proj-box {
+  background: var(--paper);
+  border: 1px solid var(--paper3);
+  border-radius: var(--rs);
+  padding: 10px 12px;
+  margin-bottom: 12px;
+}
+
+.proj-line {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12.5px;
+  color: var(--ink2);
+  padding: 3px 0;
+}
+
+.proj-line.total {
+  margin-top: 6px;
+  padding-top: 7px;
+  border-top: 1px dashed var(--paper3);
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.proj-delta {
+  font-size: 11px;
+  color: var(--ink3);
+  margin-top: 2px;
+}
+
+.proj-delta.pos {
+  color: var(--emerald);
+}
+
+.proj-delta.neg {
+  color: var(--red);
+}
+
 .summary-strip-3 {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
