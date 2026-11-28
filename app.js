@@ -11,9 +11,9 @@ import {
   getCycleKeyForDate,
   getCycleRange,
   getNextCycleKey,
-} from './budget-engine.js?v=16';
+} from './budget-engine.js?v=17';
 
-const APP_VERSION = '2.5';
+const APP_VERSION = '2.5.1';
 
 const SUPABASE_URL = 'https://rpegjcnwtsjdbqrxxzrm.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_3QFbL-uHbTadq5eQpUdDiA_hTicgtOL';
@@ -850,6 +850,7 @@ async function importJSONBackup(file) {
     name: it.name,
     category: it.category || 'Others/Irregular',
     amount: Number(it.amount || 0),
+    next_amount: it.next_amount !== null && it.next_amount !== undefined ? Number(it.next_amount) : null,
     partner_a_amount: Number(it.partner_a_amount || 0),
     partner_b_amount: Number(it.partner_b_amount || 0),
     actual_amount: it.actual_amount !== null && it.actual_amount !== undefined ? Number(it.actual_amount) : null,
@@ -1485,7 +1486,10 @@ function renderOverview(m, activeMonth) {
   const myName = isMeB ? pB : pA;
   const myPartner = isMeB ? m.partnerB : m.partnerA;
   const jointOutNeg = -Math.abs(m.jointExpenseSubtotal);
-  const myUpcomingCount = (m.upcomingJointItems?.length || 0) + (myPartner.upcomingItems?.length || 0);
+  const myChangedCount =
+    (m.nextMonthPreview?.changedJoint?.length || 0) +
+    ((isMeB ? m.nextMonthPreview?.changedPersonalB?.length : m.nextMonthPreview?.changedPersonalA?.length) || 0);
+  const myUpcomingCount = (m.upcomingJointItems?.length || 0) + (myPartner.upcomingItems?.length || 0) + myChangedCount;
 
   const potHtml = m.potTrackers.length
     ? m.potTrackers
@@ -1696,6 +1700,10 @@ function renderJoint(m) {
           : '';
         const prepTarget = isPrepayment ? computePrepaymentTarget(item) : null;
         const isAutoPaid = Boolean(item.is_auto_paid);
+        const hasNextAmt = item.next_amount !== null && item.next_amount !== undefined && item.next_amount !== '';
+        const nextBadgeAmt = hasNextAmt
+          ? (isPrepayment ? computeMonthlyAmount(item.next_amount, item.frequency) : Number(item.next_amount))
+          : 0;
         return `
         <div class="item-row" style="cursor:default;">
           ${isAutoPaid
@@ -1708,6 +1716,7 @@ function renderJoint(m) {
               <span class="badge">${esc(item.category)}</span>
               ${isPrepayment ? `<span class="badge gold">${esc(freqLbl)}</span>` : ''}
               ${isAutoPaid ? '<span class="badge emerald">Auto</span>' : ''}
+              ${hasNextAmt ? `<span class="badge gold">Next: ${fmtMoney(nextBadgeAmt)}</span>` : ''}
             </div>
             <div class="item-sub">
               <span>${esc(pA)}: ${fmtMoney(shareA)}</span>
@@ -2204,6 +2213,7 @@ function renderPersonal(m) {
                 const amt = Number(item.amount || 0);
                 const isCredit = amt < 0;
                 const isAutoPaid = Boolean(item.is_auto_paid);
+                const hasNextAmt = item.next_amount !== null && item.next_amount !== undefined && item.next_amount !== '';
                 return `
                       <div class="item-row" style="cursor:default;">
                         ${isAutoPaid
@@ -2216,6 +2226,7 @@ function renderPersonal(m) {
                             <span class="badge">${esc(item.category)}</span>
                             ${isCredit ? '<span class="badge emerald">Credit / Pot</span>' : ''}
                             ${isAutoPaid ? '<span class="badge emerald">Auto</span>' : item.is_paid ? '<span class="badge emerald">Finished</span>' : ''}
+                            ${hasNextAmt ? `<span class="badge gold">Next: ${fmtMoney(item.next_amount)}</span>` : ''}
                           </div>
                           ${showActual
                     ? `<div class="item-sub" style="align-items:center;margin-top:4px;">
@@ -2726,17 +2737,26 @@ function openItemModal(itemOrTemplate) {
     const nextCycleKey = getNextCycleKey(curCycleKey);
     const curRange = getCycleRange(curCycleKey, h.payday_day);
     const nextRange = getCycleRange(nextCycleKey, h.payday_day);
-    let selectedStartCycle = itemOrTemplate.start_cycle && itemOrTemplate.start_cycle > curCycleKey ? nextCycleKey : '';
+    const isFutureItem = Boolean(itemOrTemplate.start_cycle && itemOrTemplate.start_cycle > curCycleKey);
+    const showAppliesFrom = isNew || isFutureItem;
+    const supportsNextAmount =
+      !isNew &&
+      !isFutureItem &&
+      ['regular_expense', 'budgeted_expense', 'prepayment', 'debt', 'personal_bill', 'savings'].includes(section);
+    let selectedStartCycle = isFutureItem ? nextCycleKey : '';
 
     body.innerHTML = `
       <form id="item-modal-form">
-        <div class="fg">
-          <div class="fl">Applies From</div>
-          <div class="seg-tabs" style="margin-bottom:0;padding:3px;">
-            <button type="button" class="seg-tab ${selectedStartCycle === '' ? 'on' : ''}" data-im-when="" style="padding:7px 8px;font-size:12px;">This Month (${esc(curRange.shortLabel)})</button>
-            <button type="button" class="seg-tab ${selectedStartCycle !== '' ? 'on' : ''}" data-im-when="${esc(nextCycleKey)}" style="padding:7px 8px;font-size:12px;">Next Month (${esc(nextRange.shortLabel)})</button>
-          </div>
-        </div>
+        ${showAppliesFrom
+          ? `<div class="fg">
+              <div class="fl">Applies From</div>
+              <div class="seg-tabs" style="margin-bottom:0;padding:3px;">
+                <button type="button" class="seg-tab ${selectedStartCycle === '' ? 'on' : ''}" data-im-when="" style="padding:7px 8px;font-size:12px;">This Month (${esc(curRange.shortLabel)})</button>
+                <button type="button" class="seg-tab ${selectedStartCycle !== '' ? 'on' : ''}" data-im-when="${esc(nextCycleKey)}" style="padding:7px 8px;font-size:12px;">Next Month (${esc(nextRange.shortLabel)})</button>
+              </div>
+            </div>`
+          : ''
+        }
         <div class="fg">
           <label class="fl" for="im-name">Name</label>
           <input class="fi" id="im-name" type="text" value="${esc(itemOrTemplate.name || '')}" required placeholder="e.g. Mortgage, Groceries, Phone" />
@@ -2806,6 +2826,14 @@ function openItemModal(itemOrTemplate) {
           ? (Number(itemOrTemplate.custom_split_a) * 100).toFixed(1)
           : ''
         }" placeholder="Default" />
+              </div>`
+        : ''
+      }
+        ${supportsNextAmount
+        ? `<div class="fg">
+                <label class="fl" for="im-next-amt">${isPrep ? 'Next Month Bill Cost' : 'Next Month Amount'} — ${esc(nextRange.shortLabel)} (optional)</label>
+                ${signedAmtInputHtml({ id: 'im-next-amt', val: itemOrTemplate.next_amount ?? '', placeholder: 'Same as this month' })}
+                <div class="sec-sub" style="margin-top:4px;">Keeps this month unchanged and updates automatically on payday</div>
               </div>`
         : ''
       }
@@ -2898,6 +2926,11 @@ function openItemModal(itemOrTemplate) {
       const custom_split_a =
         customSplitRaw !== undefined && customSplitRaw !== '' ? Math.min(1, Math.max(0, Number(customSplitRaw) / 100)) : null;
 
+      const nextAmtRaw = $('im-next-amt')?.value?.trim();
+      const next_amount = supportsNextAmount
+        ? (nextAmtRaw !== undefined && nextAmtRaw !== '' ? readSignedAmt('im-next-amt', null) : null)
+        : null;
+
       let payload = {
         household_id: h.id,
         scope,
@@ -2909,7 +2942,8 @@ function openItemModal(itemOrTemplate) {
         is_auto_paid: isAutoPaid,
         due_date: isPrep ? ($('im-due-date')?.value || null) : null,
         custom_split_a,
-        start_cycle: selectedStartCycle,
+        start_cycle: supportsNextAmount ? '' : selectedStartCycle,
+        next_amount,
       };
 
       if (isIncome) {
@@ -3258,6 +3292,7 @@ function openNextMonthModal(m) {
   const myCur = isMeB ? m.partnerB : m.partnerA;
   const myNext = isMeB ? np.partnerB : np.partnerA;
   const myStarting = isMeB ? np.startingPersonalB : np.startingPersonalA;
+  const myChanged = isMeB ? (np.changedPersonalB || []) : (np.changedPersonalA || []);
   const myClearing = isMeB ? np.clearingPersonalB : np.clearingPersonalA;
 
   const jointDelta = np.jointDisposable - m.jointDisposable;
@@ -3269,6 +3304,10 @@ function openNextMonthModal(m) {
     return `<div class="proj-delta ${cls}">${sign}${fmtMoney(d)} vs this month</div>`;
   };
 
+  const changedList = [
+    ...(np.changedJoint || []).map((it) => ({ ...it, _scopeTag: 'Joint' })),
+    ...myChanged.map((it) => ({ ...it, _scopeTag: 'Personal' })),
+  ];
   const startingList = [
     ...np.startingJoint.map((it) => ({ ...it, _scopeTag: 'Joint' })),
     ...myStarting.map((it) => ({ ...it, _scopeTag: 'Personal' })),
@@ -3315,6 +3354,41 @@ function openNextMonthModal(m) {
         ${myNext.budgetedExpected !== 0 ? `<div class="proj-line"><span>Planned Budgeted Items</span><span class="num">${fmtMoney(-myNext.budgetedExpected)}</span></div>` : ''}
         <div class="proj-line total"><span>Projected Reste</span><span class="num">${fmtMoney(myNext.disposable)}</span></div>
       </div>
+
+      ${
+        changedList.length
+          ? `<div class="fg">
+              <div class="fl">Changing Next Month (${changedList.length})</div>
+              <div class="item-list">
+                ${changedList
+                  .map((it) => {
+                    const isPrep = it.section === 'prepayment';
+                    const curAmt = isPrep
+                      ? computeMonthlyAmount(it.raw_cost ?? it.amount, it.frequency)
+                      : Number(it.amount || 0);
+                    const nextAmt = isPrep
+                      ? computeMonthlyAmount(it.next_amount, it.frequency)
+                      : Number(it.next_amount || 0);
+                    return `
+                      <div class="item-row clickable" data-proj-edit="${esc(it.id)}" title="Tap to edit">
+                        <div class="item-main">
+                          <div class="item-name">
+                            <span>${esc(it.name)}</span>
+                            <span class="badge gold">${esc(it._scopeTag)}</span>
+                            <span class="badge">${esc(SECTION_LABELS[it.section] || it.section)}</span>
+                          </div>
+                          <div class="item-sub">${fmtMoney(curAmt)} this month → ${fmtMoney(nextAmt)} next month</div>
+                        </div>
+                        <div class="item-right">
+                          <div class="item-amt">${fmtMoney(nextAmt)}</div>
+                        </div>
+                      </div>`;
+                  })
+                  .join('')}
+              </div>
+             </div>`
+          : ''
+      }
 
       <div class="fg">
         <div class="fl">Starting Next Month (${startingList.length})</div>
@@ -3688,7 +3762,7 @@ function exportJSON(model) {
 function exportCSV(model) {
   const myScope = getMyPersonalScope();
   const myPartner = myScope === 'partner_b' ? model.partnerB : model.partnerA;
-  const rows = [['Scope', 'Section', 'Name', 'Category', 'Amount', 'Partner A', 'Partner B', 'Raw Cost', 'Frequency', 'Actual', 'Paid', 'Auto-Paid', 'Due Date']];
+  const rows = [['Scope', 'Section', 'Name', 'Category', 'Amount', 'Next Amount', 'Partner A', 'Partner B', 'Raw Cost', 'Frequency', 'Actual', 'Paid', 'Auto-Paid', 'Due Date']];
   state.items
     .filter((i) => i.scope === 'joint' || i.scope === myScope)
     .forEach((i) => {
@@ -3698,6 +3772,7 @@ function exportCSV(model) {
         `"${String(i.name || '').replace(/"/g, '""')}"`,
         `"${String(i.category || '').replace(/"/g, '""')}"`,
         i.amount,
+        i.next_amount ?? '',
         i.partner_a_amount,
         i.partner_b_amount,
         i.raw_cost ?? '',

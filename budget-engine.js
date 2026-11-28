@@ -485,13 +485,38 @@ export function computeBudgetModel(household, items, spendLogs, activeMonth) {
   snap.partnerB.upcomingItems = upcomingItems.filter((i) => i.scope === 'partner_b');
 
   const isEndingThisCycle = (i) => i.section === 'personal_budgeted';
+  const hasNextAmountOverride = (i) =>
+    i.next_amount !== null && i.next_amount !== undefined && i.next_amount !== '';
+  const isChangedNext = (i) => {
+    if (!hasNextAmountOverride(i)) return false;
+    const baseVal =
+      i.section === 'prepayment'
+        ? Number(i.raw_cost !== null && i.raw_cost !== undefined ? i.raw_cost : i.amount || 0)
+        : Number(i.amount || 0);
+    return Math.abs(Number(i.next_amount) - baseVal) > 0.004;
+  };
   const endingOneOffItems = activeItems.filter(isEndingThisCycle);
   let nextMonthPreview = null;
   if (nextCycleKey) {
-    const nextList = liveItems.filter((i) => {
+    const nextList = [];
+    liveItems.forEach((i) => {
       const isFuture = Boolean(i.start_cycle && activeCycleKey && i.start_cycle > activeCycleKey);
-      if (isFuture) return i.start_cycle <= nextCycleKey;
-      return !isEndingThisCycle(i);
+      if (isFuture) {
+        if (i.start_cycle <= nextCycleKey) nextList.push(i);
+        return;
+      }
+      if (isEndingThisCycle(i)) return;
+      if (hasNextAmountOverride(i)) {
+        if (i.section === 'prepayment') {
+          const nextRaw = Number(i.next_amount);
+          const nextMonthly = Number(computeMonthlyAmount(nextRaw, i.frequency || 'monthly').toFixed(2));
+          nextList.push({ ...i, raw_cost: nextRaw, amount: nextMonthly });
+        } else {
+          nextList.push({ ...i, amount: Number(i.next_amount) });
+        }
+      } else {
+        nextList.push(i);
+      }
     });
     const nextSnap = computeBudgetSnapshot(h, nextList);
     nextMonthPreview = {
@@ -526,6 +551,9 @@ export function computeBudgetModel(household, items, spendLogs, activeMonth) {
       startingJoint: upcomingJointItems.filter((i) => i.start_cycle <= nextCycleKey),
       startingPersonalA: snap.partnerA.upcomingItems.filter((i) => i.start_cycle <= nextCycleKey),
       startingPersonalB: snap.partnerB.upcomingItems.filter((i) => i.start_cycle <= nextCycleKey),
+      changedJoint: activeItems.filter((i) => i.scope === 'joint' && isChangedNext(i)),
+      changedPersonalA: activeItems.filter((i) => i.scope === 'partner_a' && isChangedNext(i)),
+      changedPersonalB: activeItems.filter((i) => i.scope === 'partner_b' && isChangedNext(i)),
       clearingPersonalA: activeItems.filter((i) => i.scope === 'partner_a' && i.section === 'personal_budgeted'),
       clearingPersonalB: activeItems.filter((i) => i.scope === 'partner_b' && i.section === 'personal_budgeted'),
       endingOneOffCount: endingOneOffItems.length,

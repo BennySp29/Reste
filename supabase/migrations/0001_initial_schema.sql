@@ -92,6 +92,7 @@ CREATE TABLE IF NOT EXISTS public.budget_items (
     name TEXT NOT NULL,
     category TEXT NOT NULL DEFAULT 'Others/Irregular',
     amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    next_amount NUMERIC(12, 2),
     partner_a_amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
     partner_b_amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
     actual_amount NUMERIC(12, 2),
@@ -850,6 +851,27 @@ BEGIN
      WHERE household_id = p_household_id
        AND section IN ('regular_expense', 'prepayment', 'debt', 'personal_bill', 'savings')
        AND COALESCE(archived_cycle, '') = ''
+       AND (COALESCE(start_cycle, '') = '' OR start_cycle <= v_prev);
+
+    UPDATE public.budget_items
+       SET raw_cost = CASE WHEN section = 'prepayment' THEN next_amount ELSE raw_cost END,
+           amount = CASE
+               WHEN section = 'prepayment' THEN round(
+                   CASE frequency
+                       WHEN 'bi_monthly' THEN next_amount / 2.0
+                       WHEN 'quarterly' THEN next_amount / 3.0
+                       WHEN 'six_monthly' THEN next_amount / 6.0
+                       WHEN 'annually' THEN next_amount / 12.0
+                       WHEN 'four_weekly' THEN (next_amount * 13.0) / 12.0
+                       WHEN 'weekly' THEN (next_amount * 52.0) / 12.0
+                       ELSE next_amount
+                   END, 2)
+               ELSE next_amount
+           END,
+           next_amount = NULL
+     WHERE household_id = p_household_id
+       AND COALESCE(archived_cycle, '') = ''
+       AND next_amount IS NOT NULL
        AND (COALESCE(start_cycle, '') = '' OR start_cycle <= v_prev);
 
     UPDATE public.budget_items
