@@ -438,6 +438,41 @@ function computeBudgetSnapshot(h, list) {
 
 const hasOverrideVal = (val) => val !== null && val !== undefined && val !== '';
 
+function buildNextMonthHousehold(h) {
+  const src = h || {};
+  return {
+    ...src,
+    split_mode: hasOverrideVal(src.next_split_mode) ? src.next_split_mode : src.split_mode,
+    partner_a_split: hasOverrideVal(src.next_partner_a_split)
+      ? Number(src.next_partner_a_split)
+      : src.partner_a_split,
+    partner_a_joint_optional: hasOverrideVal(src.next_partner_a_joint_optional)
+      ? Number(src.next_partner_a_joint_optional)
+      : src.partner_a_joint_optional,
+    partner_b_joint_optional: hasOverrideVal(src.next_partner_b_joint_optional)
+      ? Number(src.next_partner_b_joint_optional)
+      : src.partner_b_joint_optional,
+  };
+}
+
+export function hasNextSplitOverride(h) {
+  const src = h || {};
+  const curMode = src.split_mode || 'custom';
+  const nextMode = hasOverrideVal(src.next_split_mode) ? src.next_split_mode : curMode;
+  const splitDiffers =
+    nextMode !== curMode ||
+    (nextMode === 'custom' &&
+      hasOverrideVal(src.next_partner_a_split) &&
+      Math.abs(Number(src.next_partner_a_split) - Number(src.partner_a_split ?? 0.5)) > 0.0004);
+  const optADiffers =
+    hasOverrideVal(src.next_partner_a_joint_optional) &&
+    Math.abs(Number(src.next_partner_a_joint_optional) - Number(src.partner_a_joint_optional || 0)) > 0.004;
+  const optBDiffers =
+    hasOverrideVal(src.next_partner_b_joint_optional) &&
+    Math.abs(Number(src.next_partner_b_joint_optional) - Number(src.partner_b_joint_optional || 0)) > 0.004;
+  return Boolean(splitDiffers || optADiffers || optBDiffers);
+}
+
 function isItemChangedForNext(item) {
   if (item.section === 'income') {
     return (
@@ -580,10 +615,11 @@ export function computeBudgetModel(household, items, spendLogs, activeMonth) {
       if (isEndingThisCycle(i)) return;
       nextList.push(applyNextMonthOverride(i, false));
     });
-    const nextSnap = computeBudgetSnapshot(h, nextList);
+    const nextSnap = computeBudgetSnapshot(buildNextMonthHousehold(h), nextList);
     nextMonthPreview = {
       cycleKey: nextCycleKey,
       cycleRange: nextCycleRange,
+      splitChangedNext: hasNextSplitOverride(h),
       totalHouseholdIncome: nextSnap.totalHouseholdIncome,
       jointExpenseSubtotal: nextSnap.jointExpenseSubtotal,
       jointAccountInflow: nextSnap.jointAccountInflow,
@@ -682,7 +718,7 @@ export function computeNextMonthModel(household, items, currentCycleKey) {
     nextItems.push(applyNextMonthOverride(i, true));
   });
 
-  const snap = computeBudgetSnapshot(h, nextItems);
+  const snap = computeBudgetSnapshot(buildNextMonthHousehold(h), nextItems);
   snap.personalCardCreditA = 0;
   snap.personalCardCreditB = 0;
   snap.netTransferA = snap.transferA;
@@ -709,6 +745,7 @@ export function computeNextMonthModel(household, items, currentCycleKey) {
   return {
     ...snap,
     isNextMonth: true,
+    hasNextSplitOverride: hasNextSplitOverride(h),
     paydayDay,
     currentCycleKey: curKey,
     activeCycleKey: nextCycleKey,

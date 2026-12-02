@@ -28,12 +28,16 @@ CREATE TABLE IF NOT EXISTS public.households (
     partner_a_name TEXT NOT NULL DEFAULT 'Partner 1',
     partner_b_name TEXT NOT NULL DEFAULT 'Partner 2',
     split_mode TEXT NOT NULL DEFAULT 'custom' CHECK (split_mode IN ('custom', 'suggested', 'equal')),
+    next_split_mode TEXT CHECK (next_split_mode IS NULL OR next_split_mode IN ('custom', 'suggested', 'equal')),
     partner_a_split NUMERIC(6, 4) NOT NULL DEFAULT 0.5000 CHECK (partner_a_split >= 0 AND partner_a_split <= 1),
+    next_partner_a_split NUMERIC(6, 4) CHECK (next_partner_a_split IS NULL OR (next_partner_a_split >= 0 AND next_partner_a_split <= 1)),
     joins_locked BOOLEAN NOT NULL DEFAULT FALSE,
     partner_a_joint_transfer NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
     partner_b_joint_transfer NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
     partner_a_joint_optional NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    next_partner_a_joint_optional NUMERIC(12, 2),
     partner_b_joint_optional NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    next_partner_b_joint_optional NUMERIC(12, 2),
     expense_categories JSONB NOT NULL DEFAULT '[]'::jsonb,
     income_categories JSONB NOT NULL DEFAULT '[]'::jsonb,
     created_by UUID REFERENCES auth.users(id) ON DELETE SET NULL,
@@ -892,7 +896,15 @@ BEGIN
        AND start_cycle <= p_current_cycle;
 
     UPDATE public.households
-       SET last_rollover_cycle = p_current_cycle,
+       SET split_mode = COALESCE(next_split_mode, split_mode),
+           partner_a_split = COALESCE(next_partner_a_split, partner_a_split),
+           partner_a_joint_optional = COALESCE(next_partner_a_joint_optional, partner_a_joint_optional),
+           partner_b_joint_optional = COALESCE(next_partner_b_joint_optional, partner_b_joint_optional),
+           next_split_mode = NULL,
+           next_partner_a_split = NULL,
+           next_partner_a_joint_optional = NULL,
+           next_partner_b_joint_optional = NULL,
+           last_rollover_cycle = p_current_cycle,
            active_month = 'current'
      WHERE id = p_household_id;
 
