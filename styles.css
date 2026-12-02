@@ -1055,66 +1055,78 @@ body.dark .link-btn {
   font-weight: 600;
 }
 
-.hero-next-btn {
-  margin-top: 10px;
-  width: 100%;
+.cycle-bar {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding: 8px 16px;
+  background: var(--cream);
+  border-bottom: 1px solid var(--paper3);
+  flex-shrink: 0;
+}
+
+.cycle-pill {
   display: flex;
+  flex-direction: column;
   align-items: center;
-  justify-content: space-between;
-  padding: 9px 12px;
+  justify-content: center;
+  padding: 6px 10px;
   border-radius: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(255, 255, 255, 0.08);
-  color: #faf7f0;
-  font-size: 12.5px;
-  font-weight: 600;
-  font-family: inherit;
-  cursor: pointer;
-  transition: background-color 0.15s;
-}
-
-.hero-next-btn:active {
-  background: rgba(255, 255, 255, 0.16);
-}
-
-.proj-box {
+  border: 1.5px solid transparent;
   background: var(--paper);
-  border: 1px solid var(--paper3);
-  border-radius: var(--rs);
-  padding: 10px 12px;
-  margin-bottom: 12px;
-}
-
-.proj-line {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  font-size: 12.5px;
   color: var(--ink2);
-  padding: 3px 0;
+  cursor: pointer;
+  font-family: inherit;
+  transition: background-color 0.15s, border-color 0.15s, color 0.15s;
 }
 
-.proj-line.total {
-  margin-top: 6px;
-  padding-top: 7px;
-  border-top: 1px dashed var(--paper3);
-  font-size: 13.5px;
+.cycle-pill.on {
+  background: var(--emerald);
+  color: #fff;
+  border-color: var(--emerald);
+}
+
+.cycle-pill.next.on {
+  background: var(--gold);
+  color: #1f1606;
+  border-color: var(--gold);
+}
+
+.cycle-pill-title {
+  font-size: 12.5px;
   font-weight: 700;
-  color: var(--ink);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
 }
 
-.proj-delta {
-  font-size: 11px;
-  color: var(--ink3);
-  margin-top: 2px;
+.cycle-pill-dates {
+  font-size: 10.5px;
+  opacity: 0.82;
+  margin-top: 1px;
 }
 
-.proj-delta.pos {
-  color: var(--emerald);
+.cycle-badge {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(200, 154, 62, 0.22);
+  color: #7c5612;
 }
 
-.proj-delta.neg {
-  color: var(--red);
+body.dark .cycle-badge {
+  color: var(--gold-l);
+}
+
+.cycle-pill.next.on .cycle-badge {
+  background: rgba(0, 0, 0, 0.16);
+  color: #1f1606;
+}
+
+.hero-card.next-mode,
+.upcoming-card {
+  border: 1.5px dashed var(--gold);
 }
 
 .summary-strip-3 {

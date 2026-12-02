@@ -6,14 +6,15 @@ import {
   clampPayday,
   computeBudgetModel,
   computeMonthlyAmount,
+  computeNextMonthModel,
   computePrepaymentTarget,
   getCurrentCycleKey,
   getCycleKeyForDate,
   getCycleRange,
   getNextCycleKey,
-} from './budget-engine.js?v=17';
+} from './budget-engine.js?v=18';
 
-const APP_VERSION = '2.5.1';
+const APP_VERSION = '2.6';
 
 const SUPABASE_URL = 'https://rpegjcnwtsjdbqrxxzrm.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_3QFbL-uHbTadq5eQpUdDiA_hTicgtOL';
@@ -46,6 +47,7 @@ const state = {
   snapshots: [],
   cycleNotices: [],
   activeTab: 'overview',
+  viewCycle: 'current',
   personalScope: 'partner_a',
   jointFilterCat: 'All',
   jointSearch: '',
@@ -922,6 +924,7 @@ function showView(view) {
 
   const isApp = view === 'app';
   $('bottom-nav').classList.toggle('hidden', !isApp);
+  if (!isApp) $('cycle-switcher-bar')?.classList.add('hidden');
   updateSyncBar();
 
   if (view === 'loading') $('view-loading').classList.remove('hidden');
@@ -964,18 +967,54 @@ function getIncomeCategories() {
   return Array.isArray(custom) && custom.length ? custom : DEFAULT_INCOME_CATEGORIES;
 }
 
+function updateCycleSwitcher(curModel) {
+  const bar = $('cycle-switcher-bar');
+  if (!bar) return;
+  const show = Boolean(state.household && ['overview', 'joint', 'personal'].includes(state.activeTab));
+  bar.classList.toggle('hidden', !show);
+  if (!show || !curModel) return;
+
+  const isNext = state.viewCycle === 'next';
+  const curBtn = $('cycle-btn-current');
+  const nextBtn = $('cycle-btn-next');
+  curBtn?.classList.toggle('on', !isNext);
+  curBtn?.setAttribute('aria-selected', isNext ? 'false' : 'true');
+  nextBtn?.classList.toggle('on', isNext);
+  nextBtn?.setAttribute('aria-selected', isNext ? 'true' : 'false');
+
+  if ($('cycle-lbl-current')) $('cycle-lbl-current').textContent = curModel.cycleRange.shortLabel;
+  if ($('cycle-lbl-next')) $('cycle-lbl-next').textContent = curModel.nextCycleRange.shortLabel;
+
+  const isMeB = getMyPersonalScope() === 'partner_b';
+  const myUpcoming = isMeB ? curModel.partnerB.upcomingItems.length : curModel.partnerA.upcomingItems.length;
+  const myChanged =
+    (curModel.nextMonthPreview?.changedJoint?.length || 0) +
+    ((isMeB ? curModel.nextMonthPreview?.changedPersonalB?.length : curModel.nextMonthPreview?.changedPersonalA?.length) || 0);
+  const plannedCount = (curModel.upcomingJointItems?.length || 0) + myUpcoming + myChanged;
+
+  const badge = $('cycle-next-badge');
+  if (badge) {
+    badge.textContent = String(plannedCount);
+    badge.classList.toggle('hidden', plannedCount === 0);
+  }
+}
+
 function renderAll() {
   if (!state.household) return;
   const mc = $('main-content');
   const prevScroll = mc ? mc.scrollTop : 0;
   const activeMonth = getCurrentCycleKey(state.household?.payday_day);
-  const model = computeBudgetModel(state.household, state.items, state.spendLogs, activeMonth);
+  const curModel = computeBudgetModel(state.household, state.items, state.spendLogs, activeMonth);
+  updateCycleSwitcher(curModel);
+
+  const needsNext = state.viewCycle === 'next' && ['overview', 'joint', 'personal'].includes(state.activeTab);
+  const model = needsNext ? computeNextMonthModel(state.household, state.items, activeMonth) : curModel;
 
   if (state.activeTab === 'overview') renderOverview(model, activeMonth);
   else if (state.activeTab === 'joint') renderJoint(model);
-  else if (state.activeTab === 'spend') renderSpend(model, activeMonth);
+  else if (state.activeTab === 'spend') renderSpend(curModel, activeMonth);
   else if (state.activeTab === 'personal') renderPersonal(model);
-  else if (state.activeTab === 'household') renderHouseholdTab(model);
+  else if (state.activeTab === 'household') renderHouseholdTab(curModel);
 
   if (mc) mc.scrollTop = prevScroll;
 }
@@ -1173,6 +1212,32 @@ async function commitInlineValue(kind, id, nextVal) {
   const item = state.items.find((i) => i.id === id);
   if (!item) return;
 
+  const curCycleKey = getCurrentCycleKey(h.payday_day);
+  const isFutureItem = Boolean(item.start_cycle && item.start_cycle > curCycleKey);
+
+  if (state.viewCycle === 'next' && !isFutureItem) {
+    if (kind === 'item-amount') {
+      const matchesCur = Math.abs(nextVal - Number(item.amount || 0)) < 0.0001;
+      await runMutation(
+        { table: 'budget_items', action: 'update', id, payload: { next_amount: matchesCur ? null : nextVal } },
+        matchesCur ? `${item.name} next month reset to ${fmtMoney(nextVal)}` : `${item.name} next month: ${fmtMoney(nextVal)}`
+      );
+      return;
+    }
+    if (kind === 'item-prepay-raw') {
+      const curRaw = Number(item.raw_cost !== null && item.raw_cost !== undefined ? item.raw_cost : item.amount || 0);
+      const matchesCur = Math.abs(nextVal - curRaw) < 0.0001;
+      const monthly = Number(computeMonthlyAmount(nextVal, item.frequency || 'monthly').toFixed(2));
+      await runMutation(
+        { table: 'budget_items', action: 'update', id, payload: { next_amount: matchesCur ? null : nextVal } },
+        matchesCur
+          ? `${item.name} next month reset to ${fmtMoney(nextVal)}`
+          : `${item.name} next month: ${fmtMoney(nextVal)} (${fmtMoney(monthly)}/mo)`
+      );
+      return;
+    }
+  }
+
   if (kind === 'item-amount') {
     await runMutation(
       { table: 'budget_items', action: 'update', id, payload: { amount: nextVal } },
@@ -1206,9 +1271,10 @@ function renderSplitSliderCard(m, compact = false) {
   const h = state.household;
   const pA = h.partner_a_name || 'Partner 1';
   const pB = h.partner_b_name || 'Partner 2';
+  const isNext = Boolean(m.isNextMonth);
   const pctNum = Math.round(m.split.activeA * 100);
   const pctFill = (m.split.activeA * 100).toFixed(1);
-  const unlocked = Boolean(state.splitUnlocked);
+  const unlocked = !isNext && Boolean(state.splitUnlocked);
 
   return `
     <div class="card">
@@ -1216,15 +1282,19 @@ function renderSplitSliderCard(m, compact = false) {
         <div>
           <div class="sec-title">Bill Split &amp; Auto Transfers</div>
           <div class="sec-sub">${
-            unlocked
-              ? `Slide to adjust (${fmtPct(m.split.suggestedA)} suggested), then tap Done`
-              : `Suggested by income: ${fmtPct(m.split.suggestedA)} / ${fmtPct(m.split.suggestedB)}`
+            isNext
+              ? `Next month split: ${fmtPct(m.split.activeA)} / ${fmtPct(m.split.activeB)}`
+              : unlocked
+                ? `Slide to adjust (${fmtPct(m.split.suggestedA)} suggested), then tap Done`
+                : `Suggested by income: ${fmtPct(m.split.suggestedA)} / ${fmtPct(m.split.suggestedB)}`
           }</div>
         </div>
         ${
-          unlocked
-            ? '<button class="btn btn-primary btn-sm" data-lock-split="1" type="button">Done</button>'
-            : '<button class="btn btn-sm" data-unlock-split="1" type="button">Adjust Split</button>'
+          isNext
+            ? '<span class="badge gold">Projected</span>'
+            : unlocked
+              ? '<button class="btn btn-primary btn-sm" data-lock-split="1" type="button">Done</button>'
+              : '<button class="btn btn-sm" data-unlock-split="1" type="button">Adjust Split</button>'
         }
       </div>
 
@@ -1257,7 +1327,7 @@ function renderSplitSliderCard(m, compact = false) {
               <div class="contrib-hdr"><span>${esc(pA)}</span><span class="badge emerald">Auto £50</span></div>
               <div class="contrib-line"><span>Bills share</span><span class="num" data-live-bills-a-box>${fmtMoney(m.jointBillsA)}</span></div>
               <div class="contrib-line"><span>Round-up extra</span><span class="num" data-live-extra-a>${fmtMoney(m.partnerA.jointExtra)}</span></div>
-              <div class="contrib-line"><span>Optional (+/-)</span>${valPillHtml({ kind: 'hh-opt-a', val: m.partnerA.jointOptional, allowNeg: true, small: true })}</div>
+              <div class="contrib-line"><span>Optional (+/-)</span>${isNext ? `<span class="num">${fmtMoney(m.partnerA.jointOptional)}</span>` : valPillHtml({ kind: 'hh-opt-a', val: m.partnerA.jointOptional, allowNeg: true, small: true })}</div>
               ${m.personalCardCreditA ? `<div class="contrib-line"><span>Personal card credit</span><span class="num" style="color:var(--emerald);">${fmtMoney(-m.personalCardCreditA)}</span></div>` : ''}
               <div class="contrib-line total"><span>Joint Transfer</span><span class="num" data-live-transfer-a>${fmtMoney(m.netTransferA)}</span></div>
             </div>
@@ -1265,7 +1335,7 @@ function renderSplitSliderCard(m, compact = false) {
               <div class="contrib-hdr"><span>${esc(pB)}</span><span class="badge gold">Auto £50</span></div>
               <div class="contrib-line"><span>Bills share</span><span class="num" data-live-bills-b-box>${fmtMoney(m.jointBillsB)}</span></div>
               <div class="contrib-line"><span>Round-up extra</span><span class="num" data-live-extra-b>${fmtMoney(m.partnerB.jointExtra)}</span></div>
-              <div class="contrib-line"><span>Optional (+/-)</span>${valPillHtml({ kind: 'hh-opt-b', val: m.partnerB.jointOptional, allowNeg: true, small: true })}</div>
+              <div class="contrib-line"><span>Optional (+/-)</span>${isNext ? `<span class="num">${fmtMoney(m.partnerB.jointOptional)}</span>` : valPillHtml({ kind: 'hh-opt-b', val: m.partnerB.jointOptional, allowNeg: true, small: true })}</div>
               ${m.personalCardCreditB ? `<div class="contrib-line"><span>Personal card credit</span><span class="num" style="color:var(--emerald);">${fmtMoney(-m.personalCardCreditB)}</span></div>` : ''}
               <div class="contrib-line total"><span>Joint Transfer</span><span class="num" data-live-transfer-b>${fmtMoney(m.netTransferB)}</span></div>
             </div>
@@ -1485,11 +1555,8 @@ function renderOverview(m, activeMonth) {
   const isMeB = myScope === 'partner_b';
   const myName = isMeB ? pB : pA;
   const myPartner = isMeB ? m.partnerB : m.partnerA;
+  const isNext = Boolean(m.isNextMonth);
   const jointOutNeg = -Math.abs(m.jointExpenseSubtotal);
-  const myChangedCount =
-    (m.nextMonthPreview?.changedJoint?.length || 0) +
-    ((isMeB ? m.nextMonthPreview?.changedPersonalB?.length : m.nextMonthPreview?.changedPersonalA?.length) || 0);
-  const myUpcomingCount = (m.upcomingJointItems?.length || 0) + (myPartner.upcomingItems?.length || 0) + myChangedCount;
 
   const potHtml = m.potTrackers.length
     ? m.potTrackers
@@ -1504,33 +1571,37 @@ function renderOverview(m, activeMonth) {
             <div class="pot-top">
               <span class="pot-name">${esc(p.name)}</span>
               <div style="display:flex;align-items:center;gap:6px;">
-                <span class="pot-nums num">${fmtMoney(p.actual)} /</span>
+                ${isNext ? '<span class="pot-nums num">Budget</span>' : `<span class="pot-nums num">${fmtMoney(p.actual)} /</span>`}
                 ${valPillHtml({ kind: 'item-amount', id: p.id, val: p.budget, small: true })}
-                <button class="btn btn-sm" data-log-pot="${esc(p.name)}" type="button" style="padding:3px 8px;font-size:11px;">+ Spend</button>
+                ${isNext ? '' : `<button class="btn btn-sm" data-log-pot="${esc(p.name)}" type="button" style="padding:3px 8px;font-size:11px;">+ Spend</button>`}
               </div>
             </div>
             <div class="bar-track">
               <div class="bar-fill ${barCls}" style="width:${p.pct.toFixed(1)}%"></div>
-              <div class="bar-pace-marker" style="left:${m.cyclePace.pacePct.toFixed(1)}%" title="Cycle pace: Day ${m.cyclePace.elapsedDays} of ${m.cyclePace.totalDays}"></div>
+              ${isNext ? '' : `<div class="bar-pace-marker" style="left:${m.cyclePace.pacePct.toFixed(1)}%" title="Cycle pace: Day ${m.cyclePace.elapsedDays} of ${m.cyclePace.totalDays}"></div>`}
             </div>
             <div class="pot-foot">
               <span>${esc(p.category)}</span>
-              <span>${remTxt}</span>
+              <span>${isNext ? `${fmtMoney(p.budget)} planned` : remTxt}</span>
             </div>
           </div>`;
       })
       .join('')
-    : '<div class="empty-note">No budgeted pots yet. Add one in the Joint tab.</div>';
+    : `<div class="empty-note">No budgeted pots ${isNext ? 'for next month' : 'yet'}. Add one in the Joint tab.</div>`;
 
   $('panel-overview').innerHTML = `
-    ${renderUnpaidNoticesHtml(['joint', myScope])}
-    <div class="hero-card">
+    ${isNext ? '' : renderUnpaidNoticesHtml(['joint', myScope])}
+    <div class="hero-card ${isNext ? 'next-mode' : ''}">
       <div class="hero-top">
         <div>
-          <div class="hero-kicker">Monthly Joint Reste</div>
+          <div class="hero-kicker">${isNext ? `Next Month Joint Reste · ${esc(m.cycleRange.shortLabel)}` : 'Monthly Joint Reste'}</div>
           <div class="hero-amount ${m.jointDisposable < 0 ? 'neg' : ''}" data-live-joint-reste-hero>${fmtMoney(m.jointDisposable)}</div>
         </div>
-        <button class="btn btn-sm" id="ov-log-spend-btn" style="background:rgba(255,255,255,0.14);border-color:rgba(255,255,255,0.22);color:#faf7f0;">+ Log Spend</button>
+        ${
+          isNext
+            ? '<span class="badge gold">Next Month</span>'
+            : '<button class="btn btn-sm" id="ov-log-spend-btn" style="background:rgba(255,255,255,0.14);border-color:rgba(255,255,255,0.22);color:#faf7f0;">+ Log Spend</button>'
+        }
       </div>
       <div class="hero-meta-row">
         <span>Household Income <strong class="num">${fmtMoney(m.totalHouseholdIncome)}</strong></span>
@@ -1539,7 +1610,7 @@ function renderOverview(m, activeMonth) {
       </div>
       <div class="hero-pills">
         <button class="hero-pill" data-jump-tab="joint" type="button">
-          <span class="hero-pill-lbl">Joint Reste</span>
+          <span class="hero-pill-lbl">${isNext ? 'Next Joint Reste' : 'Joint Reste'}</span>
           <span class="hero-pill-val" data-live-joint-reste>${fmtMoney(m.jointDisposable)}</span>
         </button>
         <button class="hero-pill" data-jump-tab="personal" type="button">
@@ -1547,10 +1618,6 @@ function renderOverview(m, activeMonth) {
           <span class="hero-pill-val" data-live-my-reste>${fmtMoney(myPartner.disposable)}</span>
         </button>
       </div>
-      <button class="hero-next-btn" id="ov-next-month-btn" type="button">
-        <span>Next Month · ${esc(m.nextCycleRange.shortLabel)}</span>
-        <span>${myUpcomingCount ? `${myUpcomingCount} planned · ` : ''}Projection →</span>
-      </button>
     </div>
 
     ${renderSplitSliderCard(m, false)}
@@ -1559,7 +1626,11 @@ function renderOverview(m, activeMonth) {
       <div class="sec-hdr">
         <div>
           <div class="sec-title">Budgeted Pots · ${esc(m.cycleRange.shortLabel)}</div>
-          <div class="sec-sub">Day ${m.cyclePace.elapsedDays} of ${m.cyclePace.totalDays} (${m.cyclePace.daysLeft}d left) · Line shows cycle pace</div>
+          <div class="sec-sub">${
+            isNext
+              ? 'Planned monthly allowances · Tap budget to amend for next month'
+              : `Day ${m.cyclePace.elapsedDays} of ${m.cyclePace.totalDays} (${m.cyclePace.daysLeft}d left) · Line shows cycle pace`
+          }</div>
         </div>
       </div>
       ${potHtml}
@@ -1569,7 +1640,7 @@ function renderOverview(m, activeMonth) {
       <div class="sec-hdr">
         <div>
           <div class="sec-title">Joint Spend by Category</div>
-          <div class="sec-sub">Monthly committed total: ${fmtMoney(m.jointExpenseSubtotal)} · Tap a slice</div>
+          <div class="sec-sub">${isNext ? 'Next month projected' : 'Monthly committed'} total: ${fmtMoney(m.jointExpenseSubtotal)} · Tap a slice</div>
         </div>
       </div>
       <div id="ov-pie-container">${renderCategoryPieHtml(m)}</div>
@@ -1577,7 +1648,6 @@ function renderOverview(m, activeMonth) {
   `;
 
   $('ov-log-spend-btn')?.addEventListener('click', () => openSpendModal());
-  $('ov-next-month-btn')?.addEventListener('click', () => openNextMonthModal(m));
   $('panel-overview').querySelectorAll('[data-jump-tab]').forEach((b) =>
     b.addEventListener('click', () => setActiveTab(b.dataset.jumpTab))
   );
@@ -1604,70 +1674,11 @@ const SECTION_LABELS = {
   personal_budgeted: 'Budgeted',
 };
 
-function renderUpcomingCardHtml(title, cycleLabel, upcomingItems, footerLeft, footerRight, secKey) {
-  if (!upcomingItems.length) return '';
-  const isCol = isSectionCollapsed(secKey, false);
-  const totalAmt = upcomingItems.reduce((s, i) => {
-    if (i.section === 'prepayment') return s + computeMonthlyAmount(i.raw_cost ?? i.amount, i.frequency);
-    if (i.section === 'income') return s + Number(i.amount || 0) + Number(i.partner_a_amount || 0) + Number(i.partner_b_amount || 0);
-    return s + Number(i.amount || 0);
-  }, 0);
-  return `
-    <div class="card upcoming-card">
-      <div class="sec-hdr sec-hdr-toggle ${isCol ? 'collapsed' : ''}" data-toggle-sec="${esc(secKey)}" data-sec-def="0">
-        <div>
-          <div class="sec-title-row"><span class="sec-chevron">▾</span><span class="sec-title">${esc(title)} · ${esc(cycleLabel)}</span></div>
-          <div class="sec-sub">${isCol ? `${upcomingItems.length} scheduled item(s) · ${fmtMoney(totalAmt)}` : 'Active automatically on payday · Tap to edit'}</div>
-        </div>
-        <span class="badge gold">Next Month</span>
-      </div>
-      ${
-        isCol
-          ? ''
-          : `<div class="item-list">
-              ${upcomingItems
-                .map((item) => {
-                  const isPrep = item.section === 'prepayment';
-                  const isInc = item.section === 'income';
-                  const amt = isPrep
-                    ? computeMonthlyAmount(item.raw_cost ?? item.amount, item.frequency)
-                    : isInc
-                      ? Number(item.amount || 0) + Number(item.partner_a_amount || 0) + Number(item.partner_b_amount || 0)
-                      : Number(item.amount || 0);
-                  const allowNeg = item.section === 'personal_bill' || item.section === 'personal_budgeted';
-                  return `
-                    <div class="item-row" style="cursor:default;">
-                      <div class="item-main clickable" data-edit-item="${item.id}" title="Tap to edit or move to this month">
-                        <div class="item-name">
-                          <span>${esc(item.name)}</span>
-                          <span class="badge gold">${esc(SECTION_LABELS[item.section] || item.section)}</span>
-                          ${item.is_auto_paid ? '<span class="badge emerald">Auto</span>' : ''}
-                        </div>
-                        ${item.notes ? `<div class="item-sub">${esc(item.notes)}</div>` : ''}
-                      </div>
-                      <div class="item-right">
-                        ${
-                          isPrep || isInc
-                            ? `<div class="item-amt">${fmtMoney(amt)}</div>`
-                            : valPillHtml({ kind: 'item-amount', id: item.id, val: amt, allowNeg, credit: amt < 0 })
-                        }
-                      </div>
-                    </div>`;
-                })
-                .join('')}
-             </div>
-             <div class="sec-total-bar">
-               <span>${esc(footerLeft)}</span>
-               <span class="num">${esc(footerRight)}</span>
-             </div>`
-      }
-    </div>`;
-}
-
 function renderJoint(m) {
   const h = state.household;
   const pA = h.partner_a_name || 'Partner A';
   const pB = h.partner_b_name || 'Partner B';
+  const isNext = Boolean(m.isNextMonth);
 
   const usedCats = new Set(['All']);
   [...m.regularExpenses, ...m.budgetedExpenses, ...m.prepayments].forEach((i) => {
@@ -1698,30 +1709,38 @@ function renderJoint(m) {
         const freqLbl = isPrepayment
           ? FREQUENCY_OPTIONS.find((f) => f.value === item.frequency)?.label || item.frequency
           : '';
-        const prepTarget = isPrepayment ? computePrepaymentTarget(item) : null;
+        const prepTarget = !isNext && isPrepayment ? computePrepaymentTarget(item) : null;
         const isAutoPaid = Boolean(item.is_auto_paid);
         const hasNextAmt = item.next_amount !== null && item.next_amount !== undefined && item.next_amount !== '';
         const nextBadgeAmt = hasNextAmt
           ? (isPrepayment ? computeMonthlyAmount(item.next_amount, item.frequency) : Number(item.next_amount))
           : 0;
+        const curComparison = isNext && item._isNextOverride
+          ? `<span>This month: ${fmtMoney(isPrepayment ? item._currentRawCost : item._currentAmount)}</span>`
+          : '';
         return `
         <div class="item-row" style="cursor:default;">
-          ${isAutoPaid
-            ? '<div class="item-chk on auto" data-auto-paid="1" title="Auto-paid Direct Debit">DD</div>'
-            : `<div class="item-chk ${item.is_paid ? 'on' : ''}" data-toggle-paid="${item.id}" title="Mark paid">✓</div>`
+          ${isNext
+            ? ''
+            : isAutoPaid
+              ? '<div class="item-chk on auto" data-auto-paid="1" title="Auto-paid Direct Debit">DD</div>'
+              : `<div class="item-chk ${item.is_paid ? 'on' : ''}" data-toggle-paid="${item.id}" title="Mark paid">✓</div>`
           }
           <div class="item-main clickable" data-edit-item="${item.id}" title="Tap to edit details">
             <div class="item-name">
               <span>${esc(item.name)}</span>
               <span class="badge">${esc(item.category)}</span>
               ${isPrepayment ? `<span class="badge gold">${esc(freqLbl)}</span>` : ''}
-              ${isAutoPaid ? '<span class="badge emerald">Auto</span>' : ''}
-              ${hasNextAmt ? `<span class="badge gold">Next: ${fmtMoney(nextBadgeAmt)}</span>` : ''}
+              ${isNext
+                ? `${item._isFutureNew ? '<span class="badge gold">New</span>' : ''}${item._isNextOverride ? '<span class="badge gold">Changed</span>' : ''}`
+                : `${isAutoPaid ? '<span class="badge emerald">Auto</span>' : ''}${hasNextAmt ? `<span class="badge gold">Next: ${fmtMoney(nextBadgeAmt)}</span>` : ''}`
+              }
             </div>
             <div class="item-sub">
               <span>${esc(pA)}: ${fmtMoney(shareA)}</span>
               <span>${esc(pB)}: ${fmtMoney(shareB)}</span>
               ${isPrepayment ? `<span>Bill:</span> ${valPillHtml({ kind: 'item-prepay-raw', id: item.id, val: item.raw_cost ?? item.amount, small: true })}` : ''}
+              ${curComparison}
               ${prepTarget ? (prepTarget.isOverdue ? `<span class="prep-overdue">Renewal due (${esc(prepTarget.dueLabel)})</span>` : `<span>Due ${esc(prepTarget.dueLabel)} (${esc(prepTarget.countdownLabel)})</span><span class="prep-target">Target saved: ${fmtMoney(prepTarget.targetSaved)}</span>`) : ''}
               ${item.paid_by ? `<span>Paid by ${esc(item.paid_by)}</span>` : ''}
             </div>
@@ -1741,17 +1760,19 @@ function renderJoint(m) {
     ? m.incomeItems
       .map((item) => {
         const rowTotal = Number(item.amount || 0) + Number(item.partner_a_amount || 0) + Number(item.partner_b_amount || 0);
+        const allowInlineIncome = !isNext || Boolean(item._isFutureNew);
         return `
           <div class="item-row" style="cursor:default;">
             <div class="item-main clickable" data-edit-item="${item.id}" title="Tap to edit income">
               <div class="item-name">
                 <span>${esc(item.name)}</span>
                 <span class="badge emerald">${esc(item.category)}</span>
+                ${isNext && item._isFutureNew ? '<span class="badge gold">New</span>' : ''}
               </div>
               <div class="item-sub" style="align-items:center;margin-top:4px;">
-                <span>Joint</span> ${valPillHtml({ kind: 'item-amount', id: item.id, val: item.amount || 0, small: true })}
-                <span>${esc(pA)}</span> ${valPillHtml({ kind: 'item-pa', id: item.id, val: item.partner_a_amount || 0, small: true })}
-                <span>${esc(pB)}</span> ${valPillHtml({ kind: 'item-pb', id: item.id, val: item.partner_b_amount || 0, small: true })}
+                <span>Joint</span> ${allowInlineIncome ? valPillHtml({ kind: 'item-amount', id: item.id, val: item.amount || 0, small: true }) : `<span class="num">${fmtMoney(item.amount || 0)}</span>`}
+                <span>${esc(pA)}</span> ${allowInlineIncome ? valPillHtml({ kind: 'item-pa', id: item.id, val: item.partner_a_amount || 0, small: true }) : `<span class="num">${fmtMoney(item.partner_a_amount || 0)}</span>`}
+                <span>${esc(pB)}</span> ${allowInlineIncome ? valPillHtml({ kind: 'item-pb', id: item.id, val: item.partner_b_amount || 0, small: true }) : `<span class="num">${fmtMoney(item.partner_b_amount || 0)}</span>`}
               </div>
             </div>
             <div class="item-right">
@@ -1762,7 +1783,7 @@ function renderJoint(m) {
       .join('')
     : '<div class="empty-note">No income rows added yet.</div>';
 
-  const debtTrackerHtml = m.jointDebtItems.length
+  const debtTrackerHtml = !isNext && m.jointDebtItems.length
     ? m.jointDebtItems
       .map(
         (d) => `
@@ -1787,19 +1808,8 @@ function renderJoint(m) {
   const prepCol = !filteringActive && isSectionCollapsed('joint:prepayment', true);
   const debtCol = isSectionCollapsed('joint:debt', true);
 
-  const jointUpcomingHtml = m.nextMonthPreview
-    ? renderUpcomingCardHtml(
-        'Planned for Next Month',
-        m.nextCycleRange.shortLabel,
-        m.upcomingJointItems,
-        `Projected Joint Out (${fmtMoney(m.nextMonthPreview.jointExpenseSubtotal)})`,
-        `Transfers ${fmtMoney(m.nextMonthPreview.transferA)} / ${fmtMoney(m.nextMonthPreview.transferB)}`,
-        'joint:upcoming'
-      )
-    : '';
-
   $('panel-joint').innerHTML = `
-    ${renderUnpaidNoticesHtml(['joint'])}
+    ${isNext ? '' : renderUnpaidNoticesHtml(['joint'])}
     ${renderSplitSliderCard(m, true)}
 
     ${
@@ -1871,8 +1881,6 @@ function renderJoint(m) {
           </div>`
       : ''
     }
-
-    ${jointUpcomingHtml}
 
     <div class="card" style="background:var(--emerald-p);border-color:var(--emerald);">
       <div style="display:flex;justify-content:space-between;align-items:center;font-weight:700;">
@@ -2150,7 +2158,9 @@ function renderPersonal(m) {
   const p = isA ? m.partnerA : m.partnerB;
   const optKind = isA ? 'hh-opt-a' : 'hh-opt-b';
 
+  const isNext = Boolean(m.isNextMonth);
   const renderSection = (title, sub, sectionKey, items, showActual = false) => {
+    const showAct = !isNext && showActual;
     const subtotal = items.reduce((s, i) => s + Number(i.amount || 0), 0);
     const actualSum = items.reduce((s, i) => s + Number(i.actual_amount || 0), 0);
     const allowNeg = sectionKey === 'personal_bill' || sectionKey === 'personal_budgeted';
@@ -2175,35 +2185,34 @@ function renderPersonal(m) {
       ${isCollapsed
         ? ''
         : `${isPB
-            ? `<div class="summary-strip-3">
-                  <div class="mini-stat">
-                    <div class="mini-stat-lbl">Planned Net</div>
-                    <div class="mini-stat-val">${fmtMoney(subtotal)}</div>
-                  </div>
-                  <div class="mini-stat">
-                    <div class="mini-stat-lbl">Still To Pay</div>
-                    <div class="mini-stat-val">${fmtMoney(remainingUnpaid)}</div>
-                  </div>
-                  <div class="mini-stat">
-                    <div class="mini-stat-lbl">Actual Paid</div>
-                    <div class="mini-stat-val">${fmtMoney(actualSum)}</div>
-                  </div>
+            ? `${isNext
+                ? ''
+                : `<div class="summary-strip-3">
+                    <div class="mini-stat">
+                      <div class="mini-stat-lbl">Planned Net</div>
+                      <div class="mini-stat-val">${fmtMoney(subtotal)}</div>
+                    </div>
+                    <div class="mini-stat">
+                      <div class="mini-stat-lbl">Still To Pay</div>
+                      <div class="mini-stat-val">${fmtMoney(remainingUnpaid)}</div>
+                    </div>
+                    <div class="mini-stat">
+                      <div class="mini-stat-lbl">Actual Paid</div>
+                      <div class="mini-stat-val">${fmtMoney(actualSum)}</div>
+                    </div>
+                  </div>`
+              }
+              <form class="quick-add-box" id="pb-quick-add-form">
+                <div class="seg-tabs" style="margin-bottom:6px;padding:3px;">
+                  <button type="button" class="seg-tab on" data-pb-mode="expense" style="padding:6px 8px;font-size:12px;">Expense (+)</button>
+                  <button type="button" class="seg-tab" data-pb-mode="credit" style="padding:6px 8px;font-size:12px;">Credit / From Pot (−)</button>
                 </div>
-                <form class="quick-add-box" id="pb-quick-add-form">
-                  <div class="seg-tabs" style="margin-bottom:6px;padding:3px;">
-                    <button type="button" class="seg-tab on" data-pb-mode="expense" style="padding:6px 8px;font-size:12px;">Expense (+)</button>
-                    <button type="button" class="seg-tab" data-pb-mode="credit" style="padding:6px 8px;font-size:12px;">Credit / From Pot (−)</button>
-                  </div>
-                  <div class="seg-tabs" style="margin-bottom:0;padding:3px;">
-                    <button type="button" class="seg-tab on" data-pb-when="current" style="padding:5px 8px;font-size:11.5px;">This Month</button>
-                    <button type="button" class="seg-tab" data-pb-when="next" style="padding:5px 8px;font-size:11.5px;">Next Month (${esc(m.nextCycleRange.shortLabel)})</button>
-                  </div>
-                  <div class="quick-add-row">
-                    <input class="fi" id="pb-qa-name" type="text" placeholder="Item name…" required style="flex:1;padding:8px 10px;font-size:13.5px;" />
-                    <input class="fi num" id="pb-qa-amt" type="number" step="0.01" inputmode="decimal" placeholder="0.00" required style="width:94px;padding:8px 10px;font-size:13.5px;" />
-                    <button class="btn btn-primary btn-sm" type="submit" style="padding:8px 12px;">Add</button>
-                  </div>
-                </form>`
+                <div class="quick-add-row">
+                  <input class="fi" id="pb-qa-name" type="text" placeholder="${isNext ? 'Add item for next month…' : 'Item name…'}" required style="flex:1;padding:8px 10px;font-size:13.5px;" />
+                  <input class="fi num" id="pb-qa-amt" type="number" step="0.01" inputmode="decimal" placeholder="0.00" required style="width:94px;padding:8px 10px;font-size:13.5px;" />
+                  <button class="btn btn-primary btn-sm" type="submit" style="padding:8px 12px;">Add</button>
+                </div>
+              </form>`
             : ''
           }
           <div class="item-list">
@@ -2216,39 +2225,45 @@ function renderPersonal(m) {
                 const hasNextAmt = item.next_amount !== null && item.next_amount !== undefined && item.next_amount !== '';
                 return `
                       <div class="item-row" style="cursor:default;">
-                        ${isAutoPaid
-                          ? '<div class="item-chk on auto" data-auto-paid="1" title="Auto-paid Direct Debit">DD</div>'
-                          : `<div class="item-chk ${item.is_paid ? 'on' : ''}" data-toggle-paid="${item.id}" title="Toggle done">✓</div>`
+                        ${isNext
+                          ? ''
+                          : isAutoPaid
+                            ? '<div class="item-chk on auto" data-auto-paid="1" title="Auto-paid Direct Debit">DD</div>'
+                            : `<div class="item-chk ${item.is_paid ? 'on' : ''}" data-toggle-paid="${item.id}" title="Toggle done">✓</div>`
                         }
                         <div class="item-main clickable" data-edit-item="${item.id}" title="Tap to edit details">
                           <div class="item-name">
                             <span>${esc(item.name)}</span>
                             <span class="badge">${esc(item.category)}</span>
                             ${isCredit ? '<span class="badge emerald">Credit / Pot</span>' : ''}
-                            ${isAutoPaid ? '<span class="badge emerald">Auto</span>' : item.is_paid ? '<span class="badge emerald">Finished</span>' : ''}
-                            ${hasNextAmt ? `<span class="badge gold">Next: ${fmtMoney(item.next_amount)}</span>` : ''}
+                            ${isNext
+                              ? `${item._isFutureNew ? '<span class="badge gold">New</span>' : ''}${item._isNextOverride ? '<span class="badge gold">Changed</span>' : ''}`
+                              : `${isAutoPaid ? '<span class="badge emerald">Auto</span>' : item.is_paid ? '<span class="badge emerald">Finished</span>' : ''}${hasNextAmt ? `<span class="badge gold">Next: ${fmtMoney(item.next_amount)}</span>` : ''}`
+                            }
                           </div>
-                          ${showActual
+                          ${showAct
                     ? `<div class="item-sub" style="align-items:center;margin-top:4px;">
                         <span>Plan</span> ${valPillHtml({ kind: 'item-amount', id: item.id, val: amt, allowNeg, small: true, credit: isCredit })}
                         <span>Actual</span> ${valPillHtml({ kind: 'item-actual', id: item.id, val: item.actual_amount ?? 0, allowNeg, small: true })}
                       </div>`
-                    : item.notes
-                      ? `<div class="item-sub">${esc(item.notes)}</div>`
-                      : ''
+                    : isNext && item._isNextOverride
+                      ? `<div class="item-sub"><span>This month: ${fmtMoney(item._currentAmount)}</span>${item.notes ? `<span>· ${esc(item.notes)}</span>` : ''}</div>`
+                      : item.notes
+                        ? `<div class="item-sub">${esc(item.notes)}</div>`
+                        : ''
                   }
                         </div>
-                        ${!showActual ? `<div class="item-right">${valPillHtml({ kind: 'item-amount', id: item.id, val: amt, allowNeg, credit: isCredit })}</div>` : ''}
+                        ${!showAct ? `<div class="item-right">${valPillHtml({ kind: 'item-amount', id: item.id, val: amt, allowNeg, credit: isCredit })}</div>` : ''}
                       </div>`;
               })
               .join('')
-            : '<div class="empty-note">Nothing added yet.</div>'
+            : `<div class="empty-note">${isNext && isPB ? 'Nothing planned for next month yet.' : 'Nothing added yet.'}</div>`
           }
           </div>
           <div class="sec-total-bar">
-            <span>Subtotal${showActual ? ` (Actual ${fmtMoney(actualSum)})` : ''}</span>
+            <span>Subtotal${showAct ? ` (Actual ${fmtMoney(actualSum)})` : ''}</span>
             <div style="display:flex;align-items:center;gap:8px;">
-              ${isPB && finishedCount > 0 ? `<button type="button" class="btn btn-sm" id="clear-finished-pb-btn">Clear Finished (${finishedCount})</button>` : ''}
+              ${!isNext && isPB && finishedCount > 0 ? `<button type="button" class="btn btn-sm" id="clear-finished-pb-btn">Clear Finished (${finishedCount})</button>` : ''}
               <span class="num">${fmtMoney(subtotal)}</span>
             </div>
           </div>`
@@ -2257,14 +2272,14 @@ function renderPersonal(m) {
   };
 
   $('panel-personal').innerHTML = `
-    ${renderUnpaidNoticesHtml([scope])}
-    <div class="card">
+    ${isNext ? '' : renderUnpaidNoticesHtml([scope])}
+    <div class="card ${isNext ? 'upcoming-card' : ''}">
       <div class="sec-hdr">
         <div>
-          <div class="sec-title">${esc(partnerName)}'s Monthly Reste</div>
+          <div class="sec-title">${esc(partnerName)}'s ${isNext ? `Next Month · ${esc(m.cycleRange.shortLabel)}` : 'Monthly Reste'}</div>
           <div class="sec-sub">Private to you · Transfer rounds bills up to £50 + Optional</div>
         </div>
-        <span class="badge emerald">Private</span>
+        <span class="badge ${isNext ? 'gold' : 'emerald'}">${isNext ? 'Next Month' : 'Private'}</span>
       </div>
       <div style="font-size:28px;font-weight:700;margin:4px 0 10px;" class="num">${fmtMoney(p.disposable)}</div>
       <div class="kv-grid">
@@ -2291,42 +2306,23 @@ function renderPersonal(m) {
         </div>
         <div class="kv-box">
           <div class="kv-lbl">Joint Optional (+/-)</div>
-          <div style="margin-top:4px;">${valPillHtml({ kind: optKind, val: p.jointOptional, allowNeg: true })}</div>
+          ${isNext ? `<div class="kv-val">${fmtMoney(p.jointOptional)}</div>` : `<div style="margin-top:4px;">${valPillHtml({ kind: optKind, val: p.jointOptional, allowNeg: true })}</div>`}
         </div>
       </div>
     </div>
 
-    ${renderSection('Personal Budgeted Items', 'Auto-clears each month · Use Credit (−) for pots/reimbursements', 'personal_budgeted', p.budgeted, true)}
+    ${renderSection('Personal Budgeted Items', isNext ? 'Scheduled for next month · Clears monthly after payday' : 'Auto-clears each month · Use Credit (−) for pots/reimbursements', 'personal_budgeted', p.budgeted, true)}
     ${renderSection('Debt Repayment', 'Personal credit cards & loans', 'debt', p.debts, true)}
     ${renderSection('Personal Bills', 'Direct debits, phone & subscriptions', 'personal_bill', p.bills, false)}
     ${renderSection('Savings & Investments', 'Monthly transfers & pots', 'savings', p.savings, false)}
-    ${
-      m.nextMonthPreview && p.upcomingItems?.length
-        ? renderUpcomingCardHtml(
-            'Planned for Next Month',
-            m.nextCycleRange.shortLabel,
-            p.upcomingItems,
-            'Projected Next Month Reste',
-            fmtMoney(isA ? m.nextMonthPreview.partnerADisposable : m.nextMonthPreview.partnerBDisposable),
-            'personal:upcoming'
-          )
-        : ''
-    }
   `;
 
   // Quick-add form inside Personal Budgeted Items
   let pbQuickMode = 'expense';
-  let pbQuickWhen = 'current';
   $('panel-personal').querySelectorAll('[data-pb-mode]').forEach((btn) =>
     btn.addEventListener('click', () => {
       pbQuickMode = btn.dataset.pbMode;
       $('panel-personal').querySelectorAll('[data-pb-mode]').forEach((b) => b.classList.toggle('on', b === btn));
-    })
-  );
-  $('panel-personal').querySelectorAll('[data-pb-when]').forEach((btn) =>
-    btn.addEventListener('click', () => {
-      pbQuickWhen = btn.dataset.pbWhen;
-      $('panel-personal').querySelectorAll('[data-pb-when]').forEach((b) => b.classList.toggle('on', b === btn));
     })
   );
   $('pb-quick-add-form')?.addEventListener('submit', async (e) => {
@@ -2336,7 +2332,7 @@ function renderPersonal(m) {
     if (!name || Number.isNaN(amt)) return;
     if (pbQuickMode === 'credit') amt = -amt;
     const sortOrder = state.items.filter((i) => i.scope === scope && i.section === 'personal_budgeted').length + 1;
-    const startCycle = pbQuickWhen === 'next' ? m.nextCycleKey : '';
+    const startCycle = isNext ? m.nextCycleKey : '';
     await runMutation(
       {
         table: 'budget_items',
@@ -2738,12 +2734,81 @@ function openItemModal(itemOrTemplate) {
     const curRange = getCycleRange(curCycleKey, h.payday_day);
     const nextRange = getCycleRange(nextCycleKey, h.payday_day);
     const isFutureItem = Boolean(itemOrTemplate.start_cycle && itemOrTemplate.start_cycle > curCycleKey);
+
+    if (
+      !isNew &&
+      !isFutureItem &&
+      state.viewCycle === 'next' &&
+      ['regular_expense', 'budgeted_expense', 'prepayment', 'debt', 'personal_bill', 'savings'].includes(section)
+    ) {
+      const curVal = isPrep
+        ? Number(itemOrTemplate._currentRawCost ?? itemOrTemplate.raw_cost ?? itemOrTemplate.amount ?? 0)
+        : Number(itemOrTemplate._currentAmount ?? itemOrTemplate.amount ?? 0);
+      const hasOverride =
+        itemOrTemplate.next_amount !== null &&
+        itemOrTemplate.next_amount !== undefined &&
+        itemOrTemplate.next_amount !== '';
+      const initVal = hasOverride ? Number(itemOrTemplate.next_amount) : curVal;
+
+      body.innerHTML = `
+        <form id="next-item-modal-form">
+          <div class="sec-sub" style="margin-bottom:12px;">
+            This month stays <strong>${fmtMoney(curVal)}</strong> · Updates automatically on the ${fmtOrdinal(h.payday_day)}
+          </div>
+          <div class="fg">
+            <label class="fl" for="nim-amt">${isPrep ? 'Next Month Bill Cost' : 'Next Month Amount'} (${esc(h.currency)})</label>
+            ${signedAmtInputHtml({ id: 'nim-amt', val: initVal, required: true })}
+          </div>
+          ${isPrep ? '<div class="sec-sub" id="nim-prep-preview" style="margin-bottom:12px;"></div>' : ''}
+          <div class="sheet-actions">
+            ${hasOverride ? `<button class="btn" id="nim-reset-btn" type="button" style="margin-right:auto;">Reset to ${fmtMoney(curVal)}</button>` : ''}
+            <button class="btn" id="nim-cancel-btn" type="button">Cancel</button>
+            <button class="btn btn-primary" type="submit">Save Next Month</button>
+          </div>
+        </form>
+      `;
+
+      bindSignedAmtInputs(body);
+      const updateNimPreview = () => {
+        const prev = $('nim-prep-preview');
+        if (!prev) return;
+        const nextMonthly = computeMonthlyAmount(readSignedAmt('nim-amt', curVal), itemOrTemplate.frequency || 'monthly');
+        prev.textContent = `Monthly equivalent: ${fmtMoney(nextMonthly)} / month`;
+      };
+      if (isPrep) {
+        updateNimPreview();
+        $('nim-amt')?.addEventListener('input', updateNimPreview);
+      }
+
+      $('nim-cancel-btn').addEventListener('click', closeModal);
+      $('nim-reset-btn')?.addEventListener('click', async () => {
+        closeModal();
+        await runMutation(
+          { table: 'budget_items', action: 'update', id: itemOrTemplate.id, payload: { next_amount: null } },
+          `${itemOrTemplate.name} next month reset to ${fmtMoney(curVal)}`
+        );
+      });
+      $('next-item-modal-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const nextVal = readSignedAmt('nim-amt', curVal);
+        const matchesCur = Math.abs(nextVal - curVal) < 0.0001;
+        closeModal();
+        await runMutation(
+          { table: 'budget_items', action: 'update', id: itemOrTemplate.id, payload: { next_amount: matchesCur ? null : nextVal } },
+          matchesCur
+            ? `${itemOrTemplate.name} next month reset to ${fmtMoney(curVal)}`
+            : `${itemOrTemplate.name} next month: ${fmtMoney(nextVal)}`
+        );
+      });
+      return;
+    }
+
     const showAppliesFrom = isNew || isFutureItem;
     const supportsNextAmount =
       !isNew &&
       !isFutureItem &&
       ['regular_expense', 'budgeted_expense', 'prepayment', 'debt', 'personal_bill', 'savings'].includes(section);
-    let selectedStartCycle = isFutureItem ? nextCycleKey : '';
+    let selectedStartCycle = isNew ? (state.viewCycle === 'next' ? nextCycleKey : '') : (isFutureItem ? nextCycleKey : '');
 
     body.innerHTML = `
       <form id="item-modal-form">
@@ -3279,189 +3344,6 @@ function openPreviousMonthsModal(initialCycleKey = null) {
   openModal('Previous Months & Insights', renderArchiveBody);
 }
 
-function openNextMonthModal(m) {
-  const h = state.household;
-  const np = m?.nextMonthPreview;
-  if (!h || !np) return;
-
-  const pA = h.partner_a_name || 'Partner 1';
-  const pB = h.partner_b_name || 'Partner 2';
-  const myScope = getMyPersonalScope();
-  const isMeB = myScope === 'partner_b';
-  const myName = isMeB ? pB : pA;
-  const myCur = isMeB ? m.partnerB : m.partnerA;
-  const myNext = isMeB ? np.partnerB : np.partnerA;
-  const myStarting = isMeB ? np.startingPersonalB : np.startingPersonalA;
-  const myChanged = isMeB ? (np.changedPersonalB || []) : (np.changedPersonalA || []);
-  const myClearing = isMeB ? np.clearingPersonalB : np.clearingPersonalA;
-
-  const jointDelta = np.jointDisposable - m.jointDisposable;
-  const myDelta = myNext.disposable - myCur.disposable;
-  const deltaHtml = (d) => {
-    if (Math.abs(d) < 0.005) return '<div class="proj-delta">Same as this month</div>';
-    const cls = d > 0 ? 'pos' : 'neg';
-    const sign = d > 0 ? '+' : '';
-    return `<div class="proj-delta ${cls}">${sign}${fmtMoney(d)} vs this month</div>`;
-  };
-
-  const changedList = [
-    ...(np.changedJoint || []).map((it) => ({ ...it, _scopeTag: 'Joint' })),
-    ...myChanged.map((it) => ({ ...it, _scopeTag: 'Personal' })),
-  ];
-  const startingList = [
-    ...np.startingJoint.map((it) => ({ ...it, _scopeTag: 'Joint' })),
-    ...myStarting.map((it) => ({ ...it, _scopeTag: 'Personal' })),
-  ];
-  const clearingNet = myClearing.reduce((s, it) => s + Number(it.amount || 0), 0);
-
-  const itemAmt = (it) => {
-    if (it.section === 'prepayment') return computeMonthlyAmount(it.raw_cost ?? it.amount, it.frequency);
-    if (it.section === 'income') return Number(it.amount || 0) + Number(it.partner_a_amount || 0) + Number(it.partner_b_amount || 0);
-    return Number(it.amount || 0);
-  };
-
-  openModal(`Next Month · ${np.cycleRange.shortLabel}`, (body) => {
-    body.innerHTML = `
-      <div class="sec-sub" style="margin-bottom:10px;">
-        Based on your current recurring bills, next month's planned items, and Personal Budgeted items clearing on the ${fmtOrdinal(m.paydayDay)}.
-      </div>
-
-      <div class="kv-grid" style="margin-top:0;margin-bottom:12px;">
-        <div class="kv-box">
-          <div class="kv-lbl">Projected Joint Reste</div>
-          <div class="kv-val ${np.jointDisposable < 0 ? 'insight-delta-up' : ''}">${fmtMoney(np.jointDisposable)}</div>
-          ${deltaHtml(jointDelta)}
-        </div>
-        <div class="kv-box">
-          <div class="kv-lbl">${esc(myName)}'s Reste (Private)</div>
-          <div class="kv-val ${myNext.disposable < 0 ? 'insight-delta-up' : ''}">${fmtMoney(myNext.disposable)}</div>
-          ${deltaHtml(myDelta)}
-        </div>
-      </div>
-
-      <div class="proj-box">
-        <div class="fl" style="margin-bottom:4px;">Projected Joint Transfers</div>
-        <div class="proj-line"><span>Joint Out</span><span class="num">${fmtMoney(np.jointExpenseSubtotal)}</span></div>
-        <div class="proj-line"><span>${esc(pA)} Transfer</span><span class="num">${fmtMoney(np.transferA)}</span></div>
-        <div class="proj-line"><span>${esc(pB)} Transfer</span><span class="num">${fmtMoney(np.transferB)}</span></div>
-      </div>
-
-      <div class="proj-box">
-        <div class="fl" style="margin-bottom:4px;">${esc(myName)}'s Breakdown</div>
-        <div class="proj-line"><span>Income</span><span class="num">${fmtMoney(myNext.income)}</span></div>
-        <div class="proj-line"><span>Projected Joint Transfer</span><span class="num">${fmtMoney(-myNext.transfer)}</span></div>
-        <div class="proj-line"><span>Debt, Bills &amp; Savings</span><span class="num">${fmtMoney(-myNext.recurringOutgoings)}</span></div>
-        ${myNext.budgetedExpected !== 0 ? `<div class="proj-line"><span>Planned Budgeted Items</span><span class="num">${fmtMoney(-myNext.budgetedExpected)}</span></div>` : ''}
-        <div class="proj-line total"><span>Projected Reste</span><span class="num">${fmtMoney(myNext.disposable)}</span></div>
-      </div>
-
-      ${
-        changedList.length
-          ? `<div class="fg">
-              <div class="fl">Changing Next Month (${changedList.length})</div>
-              <div class="item-list">
-                ${changedList
-                  .map((it) => {
-                    const isPrep = it.section === 'prepayment';
-                    const curAmt = isPrep
-                      ? computeMonthlyAmount(it.raw_cost ?? it.amount, it.frequency)
-                      : Number(it.amount || 0);
-                    const nextAmt = isPrep
-                      ? computeMonthlyAmount(it.next_amount, it.frequency)
-                      : Number(it.next_amount || 0);
-                    return `
-                      <div class="item-row clickable" data-proj-edit="${esc(it.id)}" title="Tap to edit">
-                        <div class="item-main">
-                          <div class="item-name">
-                            <span>${esc(it.name)}</span>
-                            <span class="badge gold">${esc(it._scopeTag)}</span>
-                            <span class="badge">${esc(SECTION_LABELS[it.section] || it.section)}</span>
-                          </div>
-                          <div class="item-sub">${fmtMoney(curAmt)} this month → ${fmtMoney(nextAmt)} next month</div>
-                        </div>
-                        <div class="item-right">
-                          <div class="item-amt">${fmtMoney(nextAmt)}</div>
-                        </div>
-                      </div>`;
-                  })
-                  .join('')}
-              </div>
-             </div>`
-          : ''
-      }
-
-      <div class="fg">
-        <div class="fl">Starting Next Month (${startingList.length})</div>
-        ${
-          startingList.length
-            ? `<div class="item-list">
-                ${startingList
-                  .map((it) => {
-                    const amt = itemAmt(it);
-                    return `
-                      <div class="item-row clickable" data-proj-edit="${esc(it.id)}" title="Tap to edit">
-                        <div class="item-main">
-                          <div class="item-name">
-                            <span>${esc(it.name)}</span>
-                            <span class="badge gold">${esc(it._scopeTag)}</span>
-                            <span class="badge">${esc(SECTION_LABELS[it.section] || it.section)}</span>
-                          </div>
-                        </div>
-                        <div class="item-right">
-                          <div class="item-amt ${amt < 0 ? 'credit' : ''}">${fmtMoney(amt)}</div>
-                        </div>
-                      </div>`;
-                  })
-                  .join('')}
-               </div>`
-            : '<div class="empty-note">No new items scheduled yet. Add any item and set Applies From → Next Month.</div>'
-        }
-      </div>
-
-      ${
-        myClearing.length
-          ? `<div class="fg">
-              <div class="fl">Clearing at Payday · Personal Budgeted (${myClearing.length} · ${fmtMoney(clearingNet)} net)</div>
-              <div class="item-list">
-                ${myClearing
-                  .map((it) => {
-                    const amt = Number(it.amount || 0);
-                    return `
-                      <div class="item-row" style="cursor:default;padding:7px 0;">
-                        <div class="item-main">
-                          <div class="item-name">
-                            <span>${esc(it.name)}</span>
-                            ${amt < 0 ? '<span class="badge emerald">Credit</span>' : ''}
-                          </div>
-                        </div>
-                        <div class="item-right">
-                          <div class="item-amt ${amt < 0 ? 'credit' : ''}">${fmtMoney(amt)}</div>
-                        </div>
-                      </div>`;
-                  })
-                  .join('')}
-              </div>
-             </div>`
-          : ''
-      }
-
-      <div class="sheet-actions">
-        <button class="btn btn-primary" id="nm-close-btn" type="button">Done</button>
-      </div>
-    `;
-
-    $('nm-close-btn')?.addEventListener('click', closeModal);
-    body.querySelectorAll('[data-proj-edit]').forEach((row) =>
-      row.addEventListener('click', () => {
-        const item = state.items.find((i) => i.id === row.dataset.projEdit);
-        if (!item) return;
-        closeModal();
-        openItemModal(item);
-      })
-    );
-  });
-}
-
 function openHouseholdSettingsModal() {
   const h = state.household;
   openModal('Household Settings', (body) => {
@@ -3802,6 +3684,17 @@ function bindGlobalEvents() {
 
   document.querySelectorAll('.nav-item').forEach((btn) =>
     btn.addEventListener('click', () => setActiveTab(btn.dataset.tab))
+  );
+
+  document.querySelectorAll('[data-view-cycle]').forEach((btn) =>
+    btn.addEventListener('click', () => {
+      const nextMode = btn.dataset.viewCycle === 'next' ? 'next' : 'current';
+      if (state.viewCycle === nextMode) return;
+      state.viewCycle = nextMode;
+      state.splitUnlocked = false;
+      $('main-content').scrollTop = 0;
+      renderAll();
+    })
   );
 
   $('modal-overlay').addEventListener('click', (e) => {

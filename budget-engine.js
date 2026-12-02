@@ -597,6 +597,97 @@ export function computeBudgetModel(household, items, spendLogs, activeMonth) {
   };
 }
 
+export function computeNextMonthModel(household, items, currentCycleKey) {
+  const h = household || {};
+  const list = Array.isArray(items) ? items : [];
+  const paydayDay = clampPayday(h.payday_day ?? 1);
+  const curKey = !currentCycleKey || currentCycleKey === 'current' ? resolveActiveCycleKey(h) : currentCycleKey;
+  const nextCycleKey = getNextCycleKey(curKey);
+  const nextCycleRange = getCycleRange(nextCycleKey, paydayDay);
+
+  const liveItems = list.filter((i) => !i.archived_cycle);
+  const nextItems = [];
+
+  liveItems.forEach((i) => {
+    const isFuture = Boolean(i.start_cycle && curKey && i.start_cycle > curKey);
+    if (isFuture) {
+      if (nextCycleKey && i.start_cycle <= nextCycleKey) {
+        nextItems.push({ ...i, _isFutureNew: true });
+      }
+      return;
+    }
+    if (i.section === 'personal_budgeted') return;
+    const hasOverride = i.next_amount !== null && i.next_amount !== undefined && i.next_amount !== '';
+    if (hasOverride) {
+      if (i.section === 'prepayment') {
+        const curRaw = Number(i.raw_cost !== null && i.raw_cost !== undefined ? i.raw_cost : i.amount || 0);
+        const curMonthly = Number(computeMonthlyAmount(curRaw, i.frequency || 'monthly').toFixed(2));
+        const nextRaw = Number(i.next_amount);
+        const nextMonthly = Number(computeMonthlyAmount(nextRaw, i.frequency || 'monthly').toFixed(2));
+        const changed = Math.abs(nextRaw - curRaw) > 0.004;
+        nextItems.push({
+          ...i,
+          raw_cost: nextRaw,
+          amount: nextMonthly,
+          _isNextOverride: changed,
+          _currentRawCost: curRaw,
+          _currentAmount: curMonthly,
+        });
+      } else {
+        const curAmt = Number(i.amount || 0);
+        const nextAmt = Number(i.next_amount);
+        const changed = Math.abs(nextAmt - curAmt) > 0.004;
+        nextItems.push({
+          ...i,
+          amount: nextAmt,
+          _isNextOverride: changed,
+          _currentAmount: curAmt,
+        });
+      }
+    } else {
+      nextItems.push({ ...i });
+    }
+  });
+
+  const snap = computeBudgetSnapshot(h, nextItems);
+  snap.personalCardCreditA = 0;
+  snap.personalCardCreditB = 0;
+  snap.netTransferA = snap.transferA;
+  snap.netTransferB = snap.transferB;
+  snap.partnerA.personalCardCredit = 0;
+  snap.partnerB.personalCardCredit = 0;
+  snap.partnerA.netTransfer = snap.transferA;
+  snap.partnerB.netTransfer = snap.transferB;
+
+  const potTrackers = snap.budgetedExpenses.map((pot) => {
+    const budget = Number(pot.amount || 0);
+    return {
+      id: pot.id,
+      name: pot.name,
+      category: pot.category,
+      budget,
+      actual: 0,
+      remaining: budget,
+      pct: 0,
+      over: false,
+    };
+  });
+
+  return {
+    ...snap,
+    isNextMonth: true,
+    paydayDay,
+    currentCycleKey: curKey,
+    activeCycleKey: nextCycleKey,
+    cycleRange: nextCycleRange,
+    cyclePace: { totalDays: 30, elapsedDays: 0, daysLeft: 30, pacePct: 0 },
+    nextCycleKey,
+    nextCycleRange,
+    monthLogs: [],
+    potTrackers,
+  };
+}
+
 export function buildArchiveAndInsights(household, items, spendLogs, snapshots, currentCycleKey) {
   const h = household || {};
   const list = Array.isArray(items) ? items : [];
