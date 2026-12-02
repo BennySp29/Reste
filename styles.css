@@ -1056,13 +1056,19 @@ body.dark .link-btn {
 }
 
 .cycle-bar {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 6px;
-  padding: 8px 16px;
-  background: var(--cream);
+  padding: 7px 14px;
+  background: var(--paper);
   border-bottom: 1px solid var(--paper3);
   flex-shrink: 0;
+}
+
+.cycle-track {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 3px;
+  background: var(--paper2);
+  padding: 3px;
+  border-radius: 11px;
 }
 
 .cycle-pill {
@@ -1070,30 +1076,44 @@ body.dark .link-btn {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 6px 10px;
-  border-radius: 10px;
-  border: 1.5px solid transparent;
-  background: var(--paper);
-  color: var(--ink2);
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: none;
+  background: transparent;
+  color: var(--ink3);
   cursor: pointer;
   font-family: inherit;
-  transition: background-color 0.15s, border-color 0.15s, color 0.15s;
+  transition: background-color 0.15s, color 0.15s, box-shadow 0.15s;
 }
 
 .cycle-pill.on {
-  background: var(--emerald);
-  color: #fff;
-  border-color: var(--emerald);
+  background: var(--cream);
+  color: var(--ink);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
 }
 
-.cycle-pill.next.on {
+.cycle-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  opacity: 0.45;
+}
+
+.cycle-dot.cur {
+  background: var(--emerald);
+}
+
+.cycle-dot.nxt {
   background: var(--gold);
-  color: #1f1606;
-  border-color: var(--gold);
+}
+
+.cycle-pill.on .cycle-dot {
+  opacity: 1;
 }
 
 .cycle-pill-title {
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 700;
   display: inline-flex;
   align-items: center;
@@ -1101,32 +1121,26 @@ body.dark .link-btn {
 }
 
 .cycle-pill-dates {
-  font-size: 10.5px;
-  opacity: 0.82;
+  font-size: 10px;
+  opacity: 0.78;
   margin-top: 1px;
 }
 
 .cycle-badge {
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 700;
-  padding: 1px 6px;
+  padding: 1px 5px;
   border-radius: 999px;
-  background: rgba(200, 154, 62, 0.22);
+  background: var(--gold-p);
   color: #7c5612;
 }
 
 body.dark .cycle-badge {
-  color: var(--gold-l);
+  color: var(--gold);
 }
 
-.cycle-pill.next.on .cycle-badge {
-  background: rgba(0, 0, 0, 0.16);
-  color: #1f1606;
-}
-
-.hero-card.next-mode,
-.upcoming-card {
-  border: 1.5px dashed var(--gold);
+.hero-card.next-mode {
+  border: 1px solid rgba(200, 154, 62, 0.45);
 }
 
 .summary-strip-3 {
