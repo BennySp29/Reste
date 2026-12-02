@@ -94,7 +94,9 @@ CREATE TABLE IF NOT EXISTS public.budget_items (
     amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
     next_amount NUMERIC(12, 2),
     partner_a_amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    next_partner_a_amount NUMERIC(12, 2),
     partner_b_amount NUMERIC(12, 2) NOT NULL DEFAULT 0.00,
+    next_partner_b_amount NUMERIC(12, 2),
     actual_amount NUMERIC(12, 2),
     raw_cost NUMERIC(12, 2),
     frequency TEXT NOT NULL DEFAULT 'monthly' CHECK (
@@ -854,8 +856,12 @@ BEGIN
        AND (COALESCE(start_cycle, '') = '' OR start_cycle <= v_prev);
 
     UPDATE public.budget_items
-       SET raw_cost = CASE WHEN section = 'prepayment' THEN next_amount ELSE raw_cost END,
+       SET raw_cost = CASE
+               WHEN section = 'prepayment' AND next_amount IS NOT NULL THEN next_amount
+               ELSE raw_cost
+           END,
            amount = CASE
+               WHEN next_amount IS NULL THEN amount
                WHEN section = 'prepayment' THEN round(
                    CASE frequency
                        WHEN 'bi_monthly' THEN next_amount / 2.0
@@ -868,10 +874,14 @@ BEGIN
                    END, 2)
                ELSE next_amount
            END,
-           next_amount = NULL
+           partner_a_amount = COALESCE(next_partner_a_amount, partner_a_amount),
+           partner_b_amount = COALESCE(next_partner_b_amount, partner_b_amount),
+           next_amount = NULL,
+           next_partner_a_amount = NULL,
+           next_partner_b_amount = NULL
      WHERE household_id = p_household_id
        AND COALESCE(archived_cycle, '') = ''
-       AND next_amount IS NOT NULL
+       AND (next_amount IS NOT NULL OR next_partner_a_amount IS NOT NULL OR next_partner_b_amount IS NOT NULL)
        AND (COALESCE(start_cycle, '') = '' OR start_cycle <= v_prev);
 
     UPDATE public.budget_items

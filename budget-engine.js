@@ -436,6 +436,88 @@ function computeBudgetSnapshot(h, list) {
   };
 }
 
+const hasOverrideVal = (val) => val !== null && val !== undefined && val !== '';
+
+function isItemChangedForNext(item) {
+  if (item.section === 'income') {
+    return (
+      (hasOverrideVal(item.next_amount) && Math.abs(Number(item.next_amount) - Number(item.amount || 0)) > 0.004) ||
+      (hasOverrideVal(item.next_partner_a_amount) &&
+        Math.abs(Number(item.next_partner_a_amount) - Number(item.partner_a_amount || 0)) > 0.004) ||
+      (hasOverrideVal(item.next_partner_b_amount) &&
+        Math.abs(Number(item.next_partner_b_amount) - Number(item.partner_b_amount || 0)) > 0.004)
+    );
+  }
+  if (!hasOverrideVal(item.next_amount)) return false;
+  const baseVal =
+    item.section === 'prepayment'
+      ? Number(item.raw_cost !== null && item.raw_cost !== undefined ? item.raw_cost : item.amount || 0)
+      : Number(item.amount || 0);
+  return Math.abs(Number(item.next_amount) - baseVal) > 0.004;
+}
+
+function applyNextMonthOverride(item, annotate = false) {
+  if (item.section === 'income') {
+    const curJ = Number(item.amount || 0);
+    const curA = Number(item.partner_a_amount || 0);
+    const curB = Number(item.partner_b_amount || 0);
+    const nextJ = hasOverrideVal(item.next_amount) ? Number(item.next_amount) : curJ;
+    const nextA = hasOverrideVal(item.next_partner_a_amount) ? Number(item.next_partner_a_amount) : curA;
+    const nextB = hasOverrideVal(item.next_partner_b_amount) ? Number(item.next_partner_b_amount) : curB;
+    const changed =
+      Math.abs(nextJ - curJ) > 0.004 || Math.abs(nextA - curA) > 0.004 || Math.abs(nextB - curB) > 0.004;
+    if (!annotate) {
+      return { ...item, amount: nextJ, partner_a_amount: nextA, partner_b_amount: nextB };
+    }
+    return {
+      ...item,
+      amount: nextJ,
+      partner_a_amount: nextA,
+      partner_b_amount: nextB,
+      _isNextOverride: changed,
+      _currentAmount: curJ,
+      _currentPartnerAAmount: curA,
+      _currentPartnerBAmount: curB,
+      _currentRowTotal: curJ + curA + curB,
+    };
+  }
+  if (!hasOverrideVal(item.next_amount)) {
+    return { ...item };
+  }
+  if (item.section === 'prepayment') {
+    const curRaw = Number(
+      item.raw_cost !== null && item.raw_cost !== undefined ? item.raw_cost : item.amount || 0
+    );
+    const curMonthly = Number(computeMonthlyAmount(curRaw, item.frequency || 'monthly').toFixed(2));
+    const nextRaw = Number(item.next_amount);
+    const nextMonthly = Number(computeMonthlyAmount(nextRaw, item.frequency || 'monthly').toFixed(2));
+    const changed = Math.abs(nextRaw - curRaw) > 0.004;
+    if (!annotate) {
+      return { ...item, raw_cost: nextRaw, amount: nextMonthly };
+    }
+    return {
+      ...item,
+      raw_cost: nextRaw,
+      amount: nextMonthly,
+      _isNextOverride: changed,
+      _currentRawCost: curRaw,
+      _currentAmount: curMonthly,
+    };
+  }
+  const curAmt = Number(item.amount || 0);
+  const nextAmt = Number(item.next_amount);
+  const changed = Math.abs(nextAmt - curAmt) > 0.004;
+  if (!annotate) {
+    return { ...item, amount: nextAmt };
+  }
+  return {
+    ...item,
+    amount: nextAmt,
+    _isNextOverride: changed,
+    _currentAmount: curAmt,
+  };
+}
+
 export function computeBudgetModel(household, items, spendLogs, activeMonth) {
   const h = household || {};
   const list = Array.isArray(items) ? items : [];
@@ -485,16 +567,6 @@ export function computeBudgetModel(household, items, spendLogs, activeMonth) {
   snap.partnerB.upcomingItems = upcomingItems.filter((i) => i.scope === 'partner_b');
 
   const isEndingThisCycle = (i) => i.section === 'personal_budgeted';
-  const hasNextAmountOverride = (i) =>
-    i.next_amount !== null && i.next_amount !== undefined && i.next_amount !== '';
-  const isChangedNext = (i) => {
-    if (!hasNextAmountOverride(i)) return false;
-    const baseVal =
-      i.section === 'prepayment'
-        ? Number(i.raw_cost !== null && i.raw_cost !== undefined ? i.raw_cost : i.amount || 0)
-        : Number(i.amount || 0);
-    return Math.abs(Number(i.next_amount) - baseVal) > 0.004;
-  };
   const endingOneOffItems = activeItems.filter(isEndingThisCycle);
   let nextMonthPreview = null;
   if (nextCycleKey) {
@@ -506,17 +578,7 @@ export function computeBudgetModel(household, items, spendLogs, activeMonth) {
         return;
       }
       if (isEndingThisCycle(i)) return;
-      if (hasNextAmountOverride(i)) {
-        if (i.section === 'prepayment') {
-          const nextRaw = Number(i.next_amount);
-          const nextMonthly = Number(computeMonthlyAmount(nextRaw, i.frequency || 'monthly').toFixed(2));
-          nextList.push({ ...i, raw_cost: nextRaw, amount: nextMonthly });
-        } else {
-          nextList.push({ ...i, amount: Number(i.next_amount) });
-        }
-      } else {
-        nextList.push(i);
-      }
+      nextList.push(applyNextMonthOverride(i, false));
     });
     const nextSnap = computeBudgetSnapshot(h, nextList);
     nextMonthPreview = {
@@ -551,9 +613,9 @@ export function computeBudgetModel(household, items, spendLogs, activeMonth) {
       startingJoint: upcomingJointItems.filter((i) => i.start_cycle <= nextCycleKey),
       startingPersonalA: snap.partnerA.upcomingItems.filter((i) => i.start_cycle <= nextCycleKey),
       startingPersonalB: snap.partnerB.upcomingItems.filter((i) => i.start_cycle <= nextCycleKey),
-      changedJoint: activeItems.filter((i) => i.scope === 'joint' && isChangedNext(i)),
-      changedPersonalA: activeItems.filter((i) => i.scope === 'partner_a' && isChangedNext(i)),
-      changedPersonalB: activeItems.filter((i) => i.scope === 'partner_b' && isChangedNext(i)),
+      changedJoint: activeItems.filter((i) => i.scope === 'joint' && isItemChangedForNext(i)),
+      changedPersonalA: activeItems.filter((i) => i.scope === 'partner_a' && isItemChangedForNext(i)),
+      changedPersonalB: activeItems.filter((i) => i.scope === 'partner_b' && isItemChangedForNext(i)),
       clearingPersonalA: activeItems.filter((i) => i.scope === 'partner_a' && i.section === 'personal_budgeted'),
       clearingPersonalB: activeItems.filter((i) => i.scope === 'partner_b' && i.section === 'personal_budgeted'),
       endingOneOffCount: endingOneOffItems.length,
@@ -617,36 +679,7 @@ export function computeNextMonthModel(household, items, currentCycleKey) {
       return;
     }
     if (i.section === 'personal_budgeted') return;
-    const hasOverride = i.next_amount !== null && i.next_amount !== undefined && i.next_amount !== '';
-    if (hasOverride) {
-      if (i.section === 'prepayment') {
-        const curRaw = Number(i.raw_cost !== null && i.raw_cost !== undefined ? i.raw_cost : i.amount || 0);
-        const curMonthly = Number(computeMonthlyAmount(curRaw, i.frequency || 'monthly').toFixed(2));
-        const nextRaw = Number(i.next_amount);
-        const nextMonthly = Number(computeMonthlyAmount(nextRaw, i.frequency || 'monthly').toFixed(2));
-        const changed = Math.abs(nextRaw - curRaw) > 0.004;
-        nextItems.push({
-          ...i,
-          raw_cost: nextRaw,
-          amount: nextMonthly,
-          _isNextOverride: changed,
-          _currentRawCost: curRaw,
-          _currentAmount: curMonthly,
-        });
-      } else {
-        const curAmt = Number(i.amount || 0);
-        const nextAmt = Number(i.next_amount);
-        const changed = Math.abs(nextAmt - curAmt) > 0.004;
-        nextItems.push({
-          ...i,
-          amount: nextAmt,
-          _isNextOverride: changed,
-          _currentAmount: curAmt,
-        });
-      }
-    } else {
-      nextItems.push({ ...i });
-    }
+    nextItems.push(applyNextMonthOverride(i, true));
   });
 
   const snap = computeBudgetSnapshot(h, nextItems);

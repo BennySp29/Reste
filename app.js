@@ -12,9 +12,9 @@ import {
   getCycleKeyForDate,
   getCycleRange,
   getNextCycleKey,
-} from './budget-engine.js?v=19';
+} from './budget-engine.js?v=20';
 
-const APP_VERSION = '2.6.1';
+const APP_VERSION = '2.7';
 
 const SUPABASE_URL = 'https://rpegjcnwtsjdbqrxxzrm.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_3QFbL-uHbTadq5eQpUdDiA_hTicgtOL';
@@ -854,7 +854,15 @@ async function importJSONBackup(file) {
     amount: Number(it.amount || 0),
     next_amount: it.next_amount !== null && it.next_amount !== undefined ? Number(it.next_amount) : null,
     partner_a_amount: Number(it.partner_a_amount || 0),
+    next_partner_a_amount:
+      it.next_partner_a_amount !== null && it.next_partner_a_amount !== undefined
+        ? Number(it.next_partner_a_amount)
+        : null,
     partner_b_amount: Number(it.partner_b_amount || 0),
+    next_partner_b_amount:
+      it.next_partner_b_amount !== null && it.next_partner_b_amount !== undefined
+        ? Number(it.next_partner_b_amount)
+        : null,
     actual_amount: it.actual_amount !== null && it.actual_amount !== undefined ? Number(it.actual_amount) : null,
     raw_cost: it.raw_cost !== null && it.raw_cost !== undefined ? Number(it.raw_cost) : null,
     frequency: it.frequency || 'monthly',
@@ -1216,11 +1224,17 @@ async function commitInlineValue(kind, id, nextVal) {
   const isFutureItem = Boolean(item.start_cycle && item.start_cycle > curCycleKey);
 
   if (state.viewCycle === 'next' && !isFutureItem) {
-    if (kind === 'item-amount') {
-      const matchesCur = Math.abs(nextVal - Number(item.amount || 0)) < 0.0001;
+    const nextMap = {
+      'item-amount': { field: 'next_amount', cur: Number(item.amount || 0), label: item.name },
+      'item-pa': { field: 'next_partner_a_amount', cur: Number(item.partner_a_amount || 0), label: `${item.name} (${h.partner_a_name})` },
+      'item-pb': { field: 'next_partner_b_amount', cur: Number(item.partner_b_amount || 0), label: `${item.name} (${h.partner_b_name})` },
+    };
+    if (nextMap[kind]) {
+      const cfg = nextMap[kind];
+      const matchesCur = Math.abs(nextVal - cfg.cur) < 0.0001;
       await runMutation(
-        { table: 'budget_items', action: 'update', id, payload: { next_amount: matchesCur ? null : nextVal } },
-        matchesCur ? `${item.name} next month reset to ${fmtMoney(nextVal)}` : `${item.name} next month: ${fmtMoney(nextVal)}`
+        { table: 'budget_items', action: 'update', id, payload: { [cfg.field]: matchesCur ? null : nextVal } },
+        matchesCur ? `${cfg.label} next month reset to ${fmtMoney(nextVal)}` : `${cfg.label} next month: ${fmtMoney(nextVal)}`
       );
       return;
     }
@@ -1776,8 +1790,24 @@ function renderJoint(m) {
   const incomeHtml = m.incomeItems.length
     ? m.incomeItems
       .map((item) => {
-        const rowTotal = Number(item.amount || 0) + Number(item.partner_a_amount || 0) + Number(item.partner_b_amount || 0);
-        const allowInlineIncome = !isNext || Boolean(item._isFutureNew);
+        const curJ = Number(item.amount || 0);
+        const curA = Number(item.partner_a_amount || 0);
+        const curB = Number(item.partner_b_amount || 0);
+        const rowTotal = curJ + curA + curB;
+        const hasVal = (v) => v !== null && v !== undefined && v !== '';
+        const nextJ = hasVal(item.next_amount) ? Number(item.next_amount) : curJ;
+        const nextA = hasVal(item.next_partner_a_amount) ? Number(item.next_partner_a_amount) : curA;
+        const nextB = hasVal(item.next_partner_b_amount) ? Number(item.next_partner_b_amount) : curB;
+        const hasNextIncome =
+          !isNext &&
+          ((hasVal(item.next_amount) && Math.abs(nextJ - curJ) > 0.004) ||
+            (hasVal(item.next_partner_a_amount) && Math.abs(nextA - curA) > 0.004) ||
+            (hasVal(item.next_partner_b_amount) && Math.abs(nextB - curB) > 0.004));
+        const nextRowTotal = nextJ + nextA + nextB;
+        const curIncomeNote =
+          isNext && item._isNextOverride
+            ? `<span class="next-diff">This month: ${fmtMoney(item._currentRowTotal ?? 0)}</span>`
+            : '';
         return `
           <div class="item-row" style="cursor:default;">
             <div class="item-main clickable" data-edit-item="${item.id}" title="Tap to edit income">
@@ -1785,11 +1815,14 @@ function renderJoint(m) {
                 <span>${esc(item.name)}</span>
                 <span class="badge emerald">${esc(item.category)}</span>
                 ${isNext && item._isFutureNew ? '<span class="badge gold">New</span>' : ''}
+                ${isNext && item._isNextOverride ? '<span class="badge gold">Next</span>' : ''}
+                ${hasNextIncome ? `<span class="badge gold">Next: ${fmtMoney(nextRowTotal)}</span>` : ''}
               </div>
               <div class="item-sub" style="align-items:center;margin-top:4px;">
-                <span>Joint</span> ${allowInlineIncome ? valPillHtml({ kind: 'item-amount', id: item.id, val: item.amount || 0, small: true }) : `<span class="num">${fmtMoney(item.amount || 0)}</span>`}
-                <span>${esc(pA)}</span> ${allowInlineIncome ? valPillHtml({ kind: 'item-pa', id: item.id, val: item.partner_a_amount || 0, small: true }) : `<span class="num">${fmtMoney(item.partner_a_amount || 0)}</span>`}
-                <span>${esc(pB)}</span> ${allowInlineIncome ? valPillHtml({ kind: 'item-pb', id: item.id, val: item.partner_b_amount || 0, small: true }) : `<span class="num">${fmtMoney(item.partner_b_amount || 0)}</span>`}
+                <span>Joint</span> ${valPillHtml({ kind: 'item-amount', id: item.id, val: item.amount || 0, small: true })}
+                <span>${esc(pA)}</span> ${valPillHtml({ kind: 'item-pa', id: item.id, val: item.partner_a_amount || 0, small: true })}
+                <span>${esc(pB)}</span> ${valPillHtml({ kind: 'item-pb', id: item.id, val: item.partner_b_amount || 0, small: true })}
+                ${curIncomeNote}
               </div>
             </div>
             <div class="item-right">
@@ -2756,7 +2789,7 @@ function openItemModal(itemOrTemplate) {
     !isNew &&
     !isFutureItem &&
     state.viewCycle === 'next' &&
-    ['regular_expense', 'budgeted_expense', 'prepayment', 'debt', 'personal_bill', 'savings'].includes(section);
+    ['income', 'regular_expense', 'budgeted_expense', 'prepayment', 'debt', 'personal_bill', 'savings'].includes(section);
 
   const modalTitle = isNextEditModal
     ? `Next Month · ${itemOrTemplate.name}`
@@ -2765,6 +2798,85 @@ function openItemModal(itemOrTemplate) {
   openModal(modalTitle, (body) => {
     const curCat = itemOrTemplate.category || (isIncome ? 'Main Income' : cats[0] || 'Others/Irregular');
     const allCats = cats.includes(curCat) ? cats : [curCat, ...cats];
+
+    if (isNextEditModal && isIncome) {
+      const hasVal = (v) => v !== null && v !== undefined && v !== '';
+      const curJ = Number(itemOrTemplate._currentAmount ?? itemOrTemplate.amount ?? 0);
+      const curA = Number(itemOrTemplate._currentPartnerAAmount ?? itemOrTemplate.partner_a_amount ?? 0);
+      const curB = Number(itemOrTemplate._currentPartnerBAmount ?? itemOrTemplate.partner_b_amount ?? 0);
+      const curTotal = curJ + curA + curB;
+      const hasAnyOverride =
+        hasVal(itemOrTemplate.next_amount) ||
+        hasVal(itemOrTemplate.next_partner_a_amount) ||
+        hasVal(itemOrTemplate.next_partner_b_amount);
+      const initJ = hasVal(itemOrTemplate.next_amount) ? Number(itemOrTemplate.next_amount) : curJ;
+      const initA = hasVal(itemOrTemplate.next_partner_a_amount) ? Number(itemOrTemplate.next_partner_a_amount) : curA;
+      const initB = hasVal(itemOrTemplate.next_partner_b_amount) ? Number(itemOrTemplate.next_partner_b_amount) : curB;
+
+      body.innerHTML = `
+        <form id="next-item-modal-form">
+          <div class="sec-sub" style="margin-bottom:12px;">
+            This month stays <strong>${fmtMoney(curTotal)}</strong> · Updates automatically on the ${fmtOrdinal(h.payday_day)}
+          </div>
+          <div class="fg">
+            <label class="fl" for="nim-j">Next Month Joint Amount (${esc(h.currency)})</label>
+            <input class="fi num" id="nim-j" type="number" step="0.01" inputmode="decimal" value="${initJ}" required />
+          </div>
+          <div class="frow">
+            <div class="fg">
+              <label class="fl" for="nim-pa">Next Month ${esc(pA)}</label>
+              <input class="fi num" id="nim-pa" type="number" step="0.01" inputmode="decimal" value="${initA}" required />
+            </div>
+            <div class="fg">
+              <label class="fl" for="nim-pb">Next Month ${esc(pB)}</label>
+              <input class="fi num" id="nim-pb" type="number" step="0.01" inputmode="decimal" value="${initB}" required />
+            </div>
+          </div>
+          <div class="sheet-actions">
+            ${hasAnyOverride ? '<button class="btn" id="nim-reset-btn" type="button" style="margin-right:auto;">Reset to This Month</button>' : ''}
+            <button class="btn" id="nim-cancel-btn" type="button">Cancel</button>
+            <button class="btn btn-primary" type="submit">Save Next Month</button>
+          </div>
+        </form>
+      `;
+
+      $('nim-cancel-btn').addEventListener('click', closeModal);
+      $('nim-reset-btn')?.addEventListener('click', async () => {
+        closeModal();
+        await runMutation(
+          {
+            table: 'budget_items',
+            action: 'update',
+            id: itemOrTemplate.id,
+            payload: { next_amount: null, next_partner_a_amount: null, next_partner_b_amount: null },
+          },
+          `${itemOrTemplate.name} next month reset to ${fmtMoney(curTotal)}`
+        );
+      });
+      $('next-item-modal-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const nj = Number($('nim-j').value || 0);
+        const na = Number($('nim-pa').value || 0);
+        const nb = Number($('nim-pb').value || 0);
+        const next_amount = Math.abs(nj - curJ) < 0.004 ? null : nj;
+        const next_partner_a_amount = Math.abs(na - curA) < 0.004 ? null : na;
+        const next_partner_b_amount = Math.abs(nb - curB) < 0.004 ? null : nb;
+        const allReset = next_amount === null && next_partner_a_amount === null && next_partner_b_amount === null;
+        closeModal();
+        await runMutation(
+          {
+            table: 'budget_items',
+            action: 'update',
+            id: itemOrTemplate.id,
+            payload: { next_amount, next_partner_a_amount, next_partner_b_amount },
+          },
+          allReset
+            ? `${itemOrTemplate.name} next month reset to ${fmtMoney(curTotal)}`
+            : `${itemOrTemplate.name} next month: ${fmtMoney(nj + na + nb)}`
+        );
+      });
+      return;
+    }
 
     if (isNextEditModal) {
       const curVal = isPrep
@@ -2833,15 +2945,11 @@ function openItemModal(itemOrTemplate) {
     const supportsNextAmount =
       !isNew &&
       !isFutureItem &&
-      ['regular_expense', 'budgeted_expense', 'prepayment', 'debt', 'personal_bill', 'savings'].includes(section);
+      ['income', 'regular_expense', 'budgeted_expense', 'prepayment', 'debt', 'personal_bill', 'savings'].includes(section);
     let selectedStartCycle = isNew ? (state.viewCycle === 'next' ? nextCycleKey : '') : (isFutureItem ? nextCycleKey : '');
 
     body.innerHTML = `
       <form id="item-modal-form">
-        ${isIncome && !isNew && !isFutureItem && state.viewCycle === 'next'
-          ? '<div class="sec-sub" style="margin-bottom:10px;">Recurring income applies to both This Month and Next Month.</div>'
-          : ''
-        }
         ${showAppliesFrom
           ? `<div class="fg">
               <div class="fl">Applies From</div>
@@ -2924,7 +3032,23 @@ function openItemModal(itemOrTemplate) {
               </div>`
         : ''
       }
-        ${supportsNextAmount
+        ${supportsNextAmount && isIncome
+        ? `<div class="fg">
+                <label class="fl" for="im-next-j">Next Month Joint Amount — ${esc(nextRange.shortLabel)} (optional)</label>
+                <input class="fi num" id="im-next-j" type="number" step="0.01" inputmode="decimal" value="${itemOrTemplate.next_amount ?? ''}" placeholder="Same as this month" />
+              </div>
+              <div class="frow">
+                <div class="fg">
+                  <label class="fl" for="im-next-pa">Next Month ${esc(pA)} (optional)</label>
+                  <input class="fi num" id="im-next-pa" type="number" step="0.01" inputmode="decimal" value="${itemOrTemplate.next_partner_a_amount ?? ''}" placeholder="Same as this month" />
+                </div>
+                <div class="fg">
+                  <label class="fl" for="im-next-pb">Next Month ${esc(pB)} (optional)</label>
+                  <input class="fi num" id="im-next-pb" type="number" step="0.01" inputmode="decimal" value="${itemOrTemplate.next_partner_b_amount ?? ''}" placeholder="Same as this month" />
+                </div>
+              </div>
+              <div class="sec-sub" style="margin:-4px 0 12px;">Keeps this month unchanged and updates automatically on payday</div>`
+        : supportsNextAmount
         ? `<div class="fg">
                 <label class="fl" for="im-next-amt">${isPrep ? 'Next Month Bill Cost' : 'Next Month Amount'} — ${esc(nextRange.shortLabel)} (optional)</label>
                 ${signedAmtInputHtml({ id: 'im-next-amt', val: itemOrTemplate.next_amount ?? '', placeholder: 'Same as this month' })}
@@ -3045,6 +3169,17 @@ function openItemModal(itemOrTemplate) {
         payload.amount = Number($('im-amt').value || 0);
         payload.partner_a_amount = Number($('im-pa').value || 0);
         payload.partner_b_amount = Number($('im-pb').value || 0);
+        if (supportsNextAmount) {
+          const parseOptNext = (elId, curVal) => {
+            const raw = $(elId)?.value?.trim();
+            if (raw === undefined || raw === '') return null;
+            const num = Number(raw);
+            return Math.abs(num - curVal) <= 0.004 ? null : num;
+          };
+          payload.next_amount = parseOptNext('im-next-j', payload.amount);
+          payload.next_partner_a_amount = parseOptNext('im-next-pa', payload.partner_a_amount);
+          payload.next_partner_b_amount = parseOptNext('im-next-pb', payload.partner_b_amount);
+        }
       } else if (isPrep) {
         const raw = Number($('im-raw').value || 0);
         const freq = $('im-freq').value;
@@ -3680,7 +3815,7 @@ function exportJSON(model) {
 function exportCSV(model) {
   const myScope = getMyPersonalScope();
   const myPartner = myScope === 'partner_b' ? model.partnerB : model.partnerA;
-  const rows = [['Scope', 'Section', 'Name', 'Category', 'Amount', 'Next Amount', 'Partner A', 'Partner B', 'Raw Cost', 'Frequency', 'Actual', 'Paid', 'Auto-Paid', 'Due Date']];
+  const rows = [['Scope', 'Section', 'Name', 'Category', 'Amount', 'Next Amount', 'Partner A', 'Next Partner A', 'Partner B', 'Next Partner B', 'Raw Cost', 'Frequency', 'Actual', 'Paid', 'Auto-Paid', 'Due Date']];
   state.items
     .filter((i) => i.scope === 'joint' || i.scope === myScope)
     .forEach((i) => {
@@ -3692,7 +3827,9 @@ function exportCSV(model) {
         i.amount,
         i.next_amount ?? '',
         i.partner_a_amount,
+        i.next_partner_a_amount ?? '',
         i.partner_b_amount,
+        i.next_partner_b_amount ?? '',
         i.raw_cost ?? '',
         i.frequency || 'monthly',
         i.actual_amount ?? '',
