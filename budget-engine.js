@@ -249,8 +249,14 @@ export function getEffectiveSplitA(household, items) {
   const combinedPersonal = partnerAIncome + partnerBIncome;
   const suggestedA = combinedPersonal > 0 ? partnerAIncome / combinedPersonal : 0.5;
 
+  const isFixed = household?.split_mode === 'fixed';
   let activeA = Number(household?.partner_a_split ?? 0.5);
-  if (household?.split_mode === 'equal') {
+  if (isFixed) {
+    const fixedA = Number(household?.partner_a_joint_transfer || 0);
+    const fixedB = Number(household?.partner_b_joint_transfer || 0);
+    const fixedTotal = fixedA + fixedB;
+    activeA = fixedTotal > 0 ? fixedA / fixedTotal : 0.5;
+  } else if (household?.split_mode === 'equal') {
     activeA = 0.5;
   } else if (household?.split_mode === 'suggested') {
     activeA = suggestedA;
@@ -264,6 +270,7 @@ export function getEffectiveSplitA(household, items) {
     suggestedB: 1 - suggestedA,
     partnerAIncome,
     partnerBIncome,
+    isFixed,
   };
 }
 
@@ -338,14 +345,15 @@ function computeBudgetSnapshot(h, list) {
 
   const jointExpenseSubtotal = regularTotal + budgetedTotal + prepaymentTotal;
 
-  // Auto-calculated Joint Account Transfers (bills rounded up to nearest £50 + optional adjustment)
+  // Auto-calculated Joint Account Transfers (bills rounded up to nearest £50 + optional) or Fixed £ transfers
+  const isFixedTransfer = h.split_mode === 'fixed';
   const roundStep = Number(h.transfer_round_to ?? 50);
-  const roundedBaseA = roundUpToNearest(jointBillsA, roundStep);
-  const roundedBaseB = roundUpToNearest(jointBillsB, roundStep);
-  const jointExtraA = roundedBaseA - jointBillsA;
-  const jointExtraB = roundedBaseB - jointBillsB;
-  const jointOptionalA = Number(h.partner_a_joint_optional || 0);
-  const jointOptionalB = Number(h.partner_b_joint_optional || 0);
+  const roundedBaseA = isFixedTransfer ? Number(h.partner_a_joint_transfer || 0) : roundUpToNearest(jointBillsA, roundStep);
+  const roundedBaseB = isFixedTransfer ? Number(h.partner_b_joint_transfer || 0) : roundUpToNearest(jointBillsB, roundStep);
+  const jointExtraA = isFixedTransfer ? 0 : roundedBaseA - jointBillsA;
+  const jointExtraB = isFixedTransfer ? 0 : roundedBaseB - jointBillsB;
+  const jointOptionalA = isFixedTransfer ? 0 : Number(h.partner_a_joint_optional || 0);
+  const jointOptionalB = isFixedTransfer ? 0 : Number(h.partner_b_joint_optional || 0);
   const transferA = roundedBaseA + jointOptionalA;
   const transferB = roundedBaseB + jointOptionalB;
   const jointAccountInflow = transferA + transferB + jointDirectIncome;
@@ -406,7 +414,8 @@ function computeBudgetSnapshot(h, list) {
     .sort((a, b) => b.total - a.total);
 
   return {
-    split: { activeA, activeB, suggestedA, suggestedB },
+    isFixedTransfer,
+    split: { activeA, activeB, suggestedA, suggestedB, isFixed: isFixedTransfer },
     incomeItems,
     jointDirectIncome,
     partnerAIncome,
@@ -446,6 +455,12 @@ function buildNextMonthHousehold(h) {
     partner_a_split: hasOverrideVal(src.next_partner_a_split)
       ? Number(src.next_partner_a_split)
       : src.partner_a_split,
+    partner_a_joint_transfer: hasOverrideVal(src.next_partner_a_joint_transfer)
+      ? Number(src.next_partner_a_joint_transfer)
+      : src.partner_a_joint_transfer,
+    partner_b_joint_transfer: hasOverrideVal(src.next_partner_b_joint_transfer)
+      ? Number(src.next_partner_b_joint_transfer)
+      : src.partner_b_joint_transfer,
     partner_a_joint_optional: hasOverrideVal(src.next_partner_a_joint_optional)
       ? Number(src.next_partner_a_joint_optional)
       : src.partner_a_joint_optional,
@@ -470,7 +485,17 @@ export function hasNextSplitOverride(h) {
   const optBDiffers =
     hasOverrideVal(src.next_partner_b_joint_optional) &&
     Math.abs(Number(src.next_partner_b_joint_optional) - Number(src.partner_b_joint_optional || 0)) > 0.004;
-  return Boolean(splitDiffers || optADiffers || optBDiffers);
+  const fixedADiffers =
+    hasOverrideVal(src.next_partner_a_joint_transfer) &&
+    Math.abs(Number(src.next_partner_a_joint_transfer) - Number(src.partner_a_joint_transfer || 0)) > 0.004;
+  const fixedBDiffers =
+    hasOverrideVal(src.next_partner_b_joint_transfer) &&
+    Math.abs(Number(src.next_partner_b_joint_transfer) - Number(src.partner_b_joint_transfer || 0)) > 0.004;
+  return Boolean(
+    splitDiffers ||
+      (nextMode !== 'fixed' && (optADiffers || optBDiffers)) ||
+      (nextMode === 'fixed' && (fixedADiffers || fixedBDiffers))
+  );
 }
 
 function isItemChangedForNext(item) {

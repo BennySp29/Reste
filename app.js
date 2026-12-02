@@ -13,9 +13,9 @@ import {
   getCycleRange,
   getNextCycleKey,
   hasNextSplitOverride,
-} from './budget-engine.js?v=21';
+} from './budget-engine.js?v=22';
 
-const APP_VERSION = '2.8';
+const APP_VERSION = '2.9';
 
 const SUPABASE_URL = 'https://rpegjcnwtsjdbqrxxzrm.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_3QFbL-uHbTadq5eQpUdDiA_hTicgtOL';
@@ -841,6 +841,16 @@ async function importJSONBackup(file) {
           src.next_partner_a_split !== null && src.next_partner_a_split !== undefined
             ? Number(src.next_partner_a_split)
             : null,
+        partner_a_joint_transfer: Number(src.partner_a_joint_transfer ?? h.partner_a_joint_transfer ?? 0),
+        next_partner_a_joint_transfer:
+          src.next_partner_a_joint_transfer !== null && src.next_partner_a_joint_transfer !== undefined
+            ? Number(src.next_partner_a_joint_transfer)
+            : null,
+        partner_b_joint_transfer: Number(src.partner_b_joint_transfer ?? h.partner_b_joint_transfer ?? 0),
+        next_partner_b_joint_transfer:
+          src.next_partner_b_joint_transfer !== null && src.next_partner_b_joint_transfer !== undefined
+            ? Number(src.next_partner_b_joint_transfer)
+            : null,
         partner_a_joint_optional: Number(src.partner_a_joint_optional ?? 0),
         next_partner_a_joint_optional:
           src.next_partner_a_joint_optional !== null && src.next_partner_a_joint_optional !== undefined
@@ -1230,6 +1240,29 @@ async function commitInlineValue(kind, id, nextVal) {
     );
     return;
   }
+  if (kind === 'hh-fixed-a' || kind === 'hh-fixed-b') {
+    const isA = kind === 'hh-fixed-a';
+    const partnerName = isA ? h.partner_a_name : h.partner_b_name;
+    const curField = isA ? 'partner_a_joint_transfer' : 'partner_b_joint_transfer';
+    const cleanVal = Math.max(0, nextVal);
+    if (state.viewCycle === 'next') {
+      const nextField = isA ? 'next_partner_a_joint_transfer' : 'next_partner_b_joint_transfer';
+      const matchesCur =
+        (h.split_mode || 'custom') === 'fixed' && Math.abs(cleanVal - Number(h[curField] || 0)) < 0.0001;
+      await runMutation(
+        { table: 'households', action: 'update', id: h.id, payload: { [nextField]: matchesCur ? null : cleanVal } },
+        matchesCur
+          ? `${partnerName} next month fixed transfer reset to ${fmtMoney(cleanVal)}`
+          : `${partnerName} next month fixed transfer: ${fmtMoney(cleanVal)}`
+      );
+      return;
+    }
+    await runMutation(
+      { table: 'households', action: 'update', id: h.id, payload: { [curField]: cleanVal } },
+      `Updated ${partnerName} fixed transfer to ${fmtMoney(cleanVal)}`
+    );
+    return;
+  }
   if (kind === 'spend-amount') {
     const log = state.spendLogs.find((l) => l.id === id);
     await runMutation(
@@ -1308,22 +1341,49 @@ function renderSplitSliderCard(m, compact = false) {
   const pA = h.partner_a_name || 'Partner 1';
   const pB = h.partner_b_name || 'Partner 2';
   const isNext = Boolean(m.isNextMonth);
+  const isFixed = Boolean(m.isFixedTransfer);
   const pctNum = Math.round(m.split.activeA * 100);
   const pctFill = (m.split.activeA * 100).toFixed(1);
   const unlocked = Boolean(state.splitUnlocked);
   const effectiveMode = isNext && h.next_split_mode ? h.next_split_mode : h.split_mode;
   const splitHasNextBadge = isNext ? Boolean(m.hasNextSplitOverride) : Boolean(m.nextMonthPreview?.splitChangedNext);
-  const subText = isNext
-    ? unlocked
-      ? `Slide to adjust next month only (${fmtPct(m.split.suggestedA)} suggested), then tap Done`
-      : `Suggested by next month income: ${fmtPct(m.split.suggestedA)} / ${fmtPct(m.split.suggestedB)}`
-    : unlocked
-      ? `Slide to adjust (${fmtPct(m.split.suggestedA)} suggested), then tap Done`
-      : `Suggested by income: ${fmtPct(m.split.suggestedA)} / ${fmtPct(m.split.suggestedB)}${
-          m.nextMonthPreview?.splitChangedNext
-            ? ` · Next: ${fmtMoney(m.nextMonthPreview.transferA)} / ${fmtMoney(m.nextMonthPreview.transferB)}`
-            : ''
-        }`;
+  const nextTransfersNote =
+    !isNext && m.nextMonthPreview?.splitChangedNext
+      ? ` · Next: ${fmtMoney(m.nextMonthPreview.transferA)} / ${fmtMoney(m.nextMonthPreview.transferB)}`
+      : '';
+  const subText = isFixed
+    ? isNext
+      ? `Fixed next month transfers (${fmtPct(m.split.activeA)} / ${fmtPct(m.split.activeB)} effective)`
+      : `Fixed monthly transfers (${fmtPct(m.split.activeA)} / ${fmtPct(m.split.activeB)} effective)${nextTransfersNote}`
+    : isNext
+      ? unlocked
+        ? `Slide to adjust next month only (${fmtPct(m.split.suggestedA)} suggested), then tap Done`
+        : `Suggested by next month income: ${fmtPct(m.split.suggestedA)} / ${fmtPct(m.split.suggestedB)}`
+      : unlocked
+        ? `Slide to adjust (${fmtPct(m.split.suggestedA)} suggested), then tap Done`
+        : `Suggested by income: ${fmtPct(m.split.suggestedA)} / ${fmtPct(m.split.suggestedB)}${nextTransfersNote}`;
+
+  const renderPartnerBox = (name, cls, pObj, bills, netTransfer, optKind, fixedKind, cardCredit) => {
+    const slot = cls === 'emerald' ? 'a' : 'b';
+    if (isFixed) {
+      return `
+        <div class="contrib-box">
+          <div class="contrib-hdr"><span>${esc(name)}</span><span class="badge ${cls}">Fixed £</span></div>
+          <div class="contrib-line"><span>Fixed transfer</span>${valPillHtml({ kind: fixedKind, val: pObj.transfer, small: true })}</div>
+          ${cardCredit ? `<div class="contrib-line"><span>Personal card credit</span><span class="num" style="color:var(--emerald);">${fmtMoney(-cardCredit)}</span></div>` : ''}
+          <div class="contrib-line total"><span>Joint Transfer</span><span class="num" data-live-transfer-${slot}>${fmtMoney(netTransfer)}</span></div>
+        </div>`;
+    }
+    return `
+      <div class="contrib-box">
+        <div class="contrib-hdr"><span>${esc(name)}</span><span class="badge ${cls}">Auto £50</span></div>
+        <div class="contrib-line"><span>Bills share</span><span class="num" data-live-bills-${slot}-box>${fmtMoney(bills)}</span></div>
+        <div class="contrib-line"><span>Round-up extra</span><span class="num" data-live-extra-${slot}>${fmtMoney(pObj.jointExtra)}</span></div>
+        <div class="contrib-line"><span>Optional (+/-)</span>${valPillHtml({ kind: optKind, val: pObj.jointOptional, allowNeg: true, small: true })}</div>
+        ${cardCredit ? `<div class="contrib-line"><span>Personal card credit</span><span class="num" style="color:var(--emerald);">${fmtMoney(-cardCredit)}</span></div>` : ''}
+        <div class="contrib-line total"><span>Joint Transfer</span><span class="num" data-live-transfer-${slot}>${fmtMoney(netTransfer)}</span></div>
+      </div>`;
+  };
 
   return `
     <div class="card">
@@ -1340,47 +1400,44 @@ function renderSplitSliderCard(m, compact = false) {
       </div>
 
       <div style="display:flex;justify-content:space-between;align-items:baseline;font-size:13px;font-weight:700;">
-        <span style="color:var(--emerald);">${esc(pA)}: <span class="num" data-live-split-a>${fmtPct(m.split.activeA)}</span> (<span class="num" data-live-bills-a>${fmtMoney(m.jointBillsA)}</span>)</span>
-        <span style="color:var(--gold);">${esc(pB)}: <span class="num" data-live-split-b>${fmtPct(m.split.activeB)}</span> (<span class="num" data-live-bills-b>${fmtMoney(m.jointBillsB)}</span>)</span>
+        <span style="color:var(--emerald);">${esc(pA)}: <span class="num" data-live-split-a>${fmtPct(m.split.activeA)}</span> (<span class="num" data-live-bills-a>${isFixed ? fmtMoney(m.transferA) : fmtMoney(m.jointBillsA)}</span>)</span>
+        <span style="color:var(--gold);">${esc(pB)}: <span class="num" data-live-split-b>${fmtPct(m.split.activeB)}</span> (<span class="num" data-live-bills-b>${isFixed ? fmtMoney(m.transferB) : fmtMoney(m.jointBillsB)}</span>)</span>
       </div>
 
       ${
         unlocked
-          ? `<div class="split-slider-wrap">
-               <input type="range" min="0" max="100" step="1" value="${pctNum}" class="split-slider" id="bill-split-slider"
-                 style="background:linear-gradient(to right, var(--emerald) 0%, var(--emerald) ${pctFill}%, var(--gold) ${pctFill}%, var(--gold) 100%);"
-                 aria-label="Percentage split slider" />
-             </div>
+          ? `${
+              isFixed
+                ? `<div class="split-static-track" aria-hidden="true"><div class="split-static-fill" style="width:${pctFill}%"></div></div>`
+                : `<div class="split-slider-wrap">
+                     <input type="range" min="0" max="100" step="1" value="${pctNum}" class="split-slider" id="bill-split-slider"
+                       style="background:linear-gradient(to right, var(--emerald) 0%, var(--emerald) ${pctFill}%, var(--gold) ${pctFill}%, var(--gold) 100%);"
+                       aria-label="Percentage split slider" />
+                   </div>`
+            }
              <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:4px;">
+               ${isFixed ? '<button class="chip" id="split-preset-custom" type="button">Custom %</button>' : ''}
                <button class="chip ${effectiveMode === 'equal' ? 'on' : ''}" id="split-preset-eq" type="button">50 / 50 Equal</button>
                <button class="chip ${effectiveMode === 'suggested' ? 'on' : ''}" id="split-preset-sug-chip" type="button">Income Match (${fmtPct(m.split.suggestedA)})</button>
+               <button class="chip ${effectiveMode === 'fixed' ? 'on' : ''}" id="split-preset-fixed" type="button">Fixed £</button>
                ${isNext && m.hasNextSplitOverride ? '<button class="chip" id="split-preset-reset-next" type="button">Reset to This Month</button>' : ''}
              </div>`
           : `<div class="split-static-track" aria-hidden="true"><div class="split-static-fill" style="width:${pctFill}%"></div></div>`
       }
 
       ${compact
-      ? `<div style="display:flex;justify-content:space-between;font-size:12px;color:var(--ink2);margin-top:8px;padding-top:8px;border-top:1px dashed var(--paper3);">
-            <span>${esc(pA)} Transfer: <strong class="num" data-live-transfer-a>${fmtMoney(m.netTransferA)}</strong></span>
-            <span>${esc(pB)} Transfer: <strong class="num" data-live-transfer-b>${fmtMoney(m.netTransferB)}</strong></span>
-          </div>`
+      ? isFixed
+        ? `<div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--ink2);margin-top:8px;padding-top:8px;border-top:1px dashed var(--paper3);">
+             <span>${esc(pA)} Transfer: ${valPillHtml({ kind: 'hh-fixed-a', val: m.transferA, small: true })}</span>
+             <span>${esc(pB)} Transfer: ${valPillHtml({ kind: 'hh-fixed-b', val: m.transferB, small: true })}</span>
+           </div>`
+        : `<div style="display:flex;justify-content:space-between;font-size:12px;color:var(--ink2);margin-top:8px;padding-top:8px;border-top:1px dashed var(--paper3);">
+             <span>${esc(pA)} Transfer: <strong class="num" data-live-transfer-a>${fmtMoney(m.netTransferA)}</strong></span>
+             <span>${esc(pB)} Transfer: <strong class="num" data-live-transfer-b>${fmtMoney(m.netTransferB)}</strong></span>
+           </div>`
       : `<div class="contrib-grid">
-            <div class="contrib-box">
-              <div class="contrib-hdr"><span>${esc(pA)}</span><span class="badge emerald">Auto £50</span></div>
-              <div class="contrib-line"><span>Bills share</span><span class="num" data-live-bills-a-box>${fmtMoney(m.jointBillsA)}</span></div>
-              <div class="contrib-line"><span>Round-up extra</span><span class="num" data-live-extra-a>${fmtMoney(m.partnerA.jointExtra)}</span></div>
-              <div class="contrib-line"><span>Optional (+/-)</span>${valPillHtml({ kind: 'hh-opt-a', val: m.partnerA.jointOptional, allowNeg: true, small: true })}</div>
-              ${m.personalCardCreditA ? `<div class="contrib-line"><span>Personal card credit</span><span class="num" style="color:var(--emerald);">${fmtMoney(-m.personalCardCreditA)}</span></div>` : ''}
-              <div class="contrib-line total"><span>Joint Transfer</span><span class="num" data-live-transfer-a>${fmtMoney(m.netTransferA)}</span></div>
-            </div>
-            <div class="contrib-box">
-              <div class="contrib-hdr"><span>${esc(pB)}</span><span class="badge gold">Auto £50</span></div>
-              <div class="contrib-line"><span>Bills share</span><span class="num" data-live-bills-b-box>${fmtMoney(m.jointBillsB)}</span></div>
-              <div class="contrib-line"><span>Round-up extra</span><span class="num" data-live-extra-b>${fmtMoney(m.partnerB.jointExtra)}</span></div>
-              <div class="contrib-line"><span>Optional (+/-)</span>${valPillHtml({ kind: 'hh-opt-b', val: m.partnerB.jointOptional, allowNeg: true, small: true })}</div>
-              ${m.personalCardCreditB ? `<div class="contrib-line"><span>Personal card credit</span><span class="num" style="color:var(--emerald);">${fmtMoney(-m.personalCardCreditB)}</span></div>` : ''}
-              <div class="contrib-line total"><span>Joint Transfer</span><span class="num" data-live-transfer-b>${fmtMoney(m.netTransferB)}</span></div>
-            </div>
+            ${renderPartnerBox(pA, 'emerald', m.partnerA, m.jointBillsA, m.netTransferA, 'hh-opt-a', 'hh-fixed-a', m.personalCardCreditA)}
+            ${renderPartnerBox(pB, 'gold', m.partnerB, m.jointBillsB, m.netTransferB, 'hh-opt-b', 'hh-fixed-b', m.personalCardCreditB)}
           </div>`
     }
     </div>
@@ -1392,6 +1449,12 @@ function bindSplitSlider(rootEl) {
   const h = state.household;
   if (!h) return;
   const isNext = state.viewCycle === 'next';
+  const getLiveModel = () => {
+    const activeMonth = getCurrentCycleKey(h.payday_day);
+    return isNext
+      ? computeNextMonthModel(h, state.items, activeMonth)
+      : computeBudgetModel(h, state.items, state.spendLogs, activeMonth);
+  };
 
   rootEl.querySelector('[data-unlock-split]')?.addEventListener('click', () => {
     state.splitUnlocked = true;
@@ -1404,10 +1467,7 @@ function bindSplitSlider(rootEl) {
 
   const slider = rootEl.querySelector('#bill-split-slider');
   const updateLiveDom = () => {
-    const activeMonth = getCurrentCycleKey(h.payday_day);
-    const live = isNext
-      ? computeNextMonthModel(h, state.items, activeMonth)
-      : computeBudgetModel(h, state.items, state.spendLogs, activeMonth);
+    const live = getLiveModel();
     const pctStr = (live.split.activeA * 100).toFixed(1);
     if (slider) {
       slider.style.background = `linear-gradient(to right, var(--emerald) 0%, var(--emerald) ${pctStr}%, var(--gold) ${pctStr}%, var(--gold) 100%)`;
@@ -1437,6 +1497,7 @@ function bindSplitSlider(rootEl) {
     }
     rootEl.querySelector('#split-preset-eq')?.classList.remove('on');
     rootEl.querySelector('#split-preset-sug-chip')?.classList.remove('on');
+    rootEl.querySelector('#split-preset-fixed')?.classList.remove('on');
     updateLiveDom();
   });
 
@@ -1452,8 +1513,8 @@ function bindSplitSlider(rootEl) {
           action: 'update',
           id: h.id,
           payload: matchesCur
-            ? { next_split_mode: null, next_partner_a_split: null }
-            : { next_split_mode: 'custom', next_partner_a_split: nextSplit },
+            ? { next_split_mode: null, next_partner_a_split: null, next_partner_a_joint_transfer: null, next_partner_b_joint_transfer: null }
+            : { next_split_mode: 'custom', next_partner_a_split: nextSplit, next_partner_a_joint_transfer: null, next_partner_b_joint_transfer: null },
         },
         matchesCur ? `Next month split reset to ${val}% / ${100 - val}%` : `Next month split updated to ${val}% / ${100 - val}%`
       );
@@ -1475,8 +1536,8 @@ function bindSplitSlider(rootEl) {
           action: 'update',
           id: h.id,
           payload: matchesCur
-            ? { next_split_mode: null, next_partner_a_split: null }
-            : { next_split_mode: mode, next_partner_a_split: null },
+            ? { next_split_mode: null, next_partner_a_split: null, next_partner_a_joint_transfer: null, next_partner_b_joint_transfer: null }
+            : { next_split_mode: mode, next_partner_a_split: null, next_partner_a_joint_transfer: null, next_partner_b_joint_transfer: null },
         },
         mode === 'equal' ? 'Next month split set to 50% / 50%' : 'Next month split matched to income'
       );
@@ -1490,6 +1551,88 @@ function bindSplitSlider(rootEl) {
 
   rootEl.querySelector('#split-preset-eq')?.addEventListener('click', () => applyPreset('equal'));
   rootEl.querySelector('#split-preset-sug-chip')?.addEventListener('click', () => applyPreset('suggested'));
+
+  rootEl.querySelector('#split-preset-custom')?.addEventListener('click', async () => {
+    const live = getLiveModel();
+    const pct = Math.round(live.split.activeA * 100) / 100;
+    state.splitUnlocked = true;
+    if (isNext) {
+      await runMutation(
+        {
+          table: 'households',
+          action: 'update',
+          id: h.id,
+          payload: {
+            next_split_mode: 'custom',
+            next_partner_a_split: pct,
+            next_partner_a_joint_transfer: null,
+            next_partner_b_joint_transfer: null,
+          },
+        },
+        `Next month split set to ${Math.round(pct * 100)}% / ${Math.round((1 - pct) * 100)}%`
+      );
+      return;
+    }
+    await runMutation(
+      { table: 'households', action: 'update', id: h.id, payload: { split_mode: 'custom', partner_a_split: pct } },
+      `Split set to ${Math.round(pct * 100)}% / ${Math.round((1 - pct) * 100)}%`
+    );
+  });
+
+  rootEl.querySelector('#split-preset-fixed')?.addEventListener('click', async () => {
+    const live = getLiveModel();
+    const seedA = Number(live.transferA.toFixed(2));
+    const seedB = Number(live.transferB.toFixed(2));
+    state.splitUnlocked = false;
+    if (isNext) {
+      if ((h.split_mode || 'custom') === 'fixed') {
+        await runMutation(
+          {
+            table: 'households',
+            action: 'update',
+            id: h.id,
+            payload: {
+              next_split_mode: null,
+              next_partner_a_split: null,
+              next_partner_a_joint_transfer: null,
+              next_partner_b_joint_transfer: null,
+            },
+          },
+          'Next month reset to fixed transfers'
+        );
+      } else {
+        await runMutation(
+          {
+            table: 'households',
+            action: 'update',
+            id: h.id,
+            payload: {
+              next_split_mode: 'fixed',
+              next_partner_a_split: null,
+              next_partner_a_joint_transfer: seedA,
+              next_partner_b_joint_transfer: seedB,
+            },
+          },
+          'Next month set to fixed transfers'
+        );
+      }
+      return;
+    }
+    await runMutation(
+      {
+        table: 'households',
+        action: 'update',
+        id: h.id,
+        payload: {
+          split_mode: 'fixed',
+          partner_a_joint_transfer: seedA,
+          partner_b_joint_transfer: seedB,
+        },
+      },
+      'Switched to fixed transfers — tap amounts to adjust'
+    );
+  });
+
   rootEl.querySelector('#split-preset-reset-next')?.addEventListener('click', async () => {
     state.splitUnlocked = false;
     await runMutation(
@@ -1502,6 +1645,8 @@ function bindSplitSlider(rootEl) {
           next_partner_a_split: null,
           next_partner_a_joint_optional: null,
           next_partner_b_joint_optional: null,
+          next_partner_a_joint_transfer: null,
+          next_partner_b_joint_transfer: null,
         },
       },
       'Next month split reset to match this month'
