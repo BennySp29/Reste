@@ -13,9 +13,9 @@ import {
   getCycleRange,
   getNextCycleKey,
   hasNextSplitOverride,
-} from './budget-engine.js?v=22';
+} from './budget-engine.js?v=23';
 
-const APP_VERSION = '2.9';
+const APP_VERSION = '2.9.1';
 
 const SUPABASE_URL = 'https://rpegjcnwtsjdbqrxxzrm.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_3QFbL-uHbTadq5eQpUdDiA_hTicgtOL';
@@ -1369,7 +1369,8 @@ function renderSplitSliderCard(m, compact = false) {
       return `
         <div class="contrib-box">
           <div class="contrib-hdr"><span>${esc(name)}</span><span class="badge ${cls}">Fixed £</span></div>
-          <div class="contrib-line"><span>Fixed transfer</span>${valPillHtml({ kind: fixedKind, val: pObj.transfer, small: true })}</div>
+          <div class="contrib-line"><span>Fixed</span>${valPillHtml({ kind: fixedKind, val: pObj.transfer, small: true })}</div>
+          <div class="contrib-line"><span>Bills share</span><span class="num" data-live-bills-${slot}-box>${fmtMoney(bills)}</span></div>
           ${cardCredit ? `<div class="contrib-line"><span>Personal card credit</span><span class="num" style="color:var(--emerald);">${fmtMoney(-cardCredit)}</span></div>` : ''}
           <div class="contrib-line total"><span>Joint Transfer</span><span class="num" data-live-transfer-${slot}>${fmtMoney(netTransfer)}</span></div>
         </div>`;
@@ -1399,7 +1400,7 @@ function renderSplitSliderCard(m, compact = false) {
         }
       </div>
 
-      <div style="display:flex;justify-content:space-between;align-items:baseline;font-size:13px;font-weight:700;">
+      <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:4px 8px;font-size:13px;font-weight:700;">
         <span style="color:var(--emerald);">${esc(pA)}: <span class="num" data-live-split-a>${fmtPct(m.split.activeA)}</span> (<span class="num" data-live-bills-a>${isFixed ? fmtMoney(m.transferA) : fmtMoney(m.jointBillsA)}</span>)</span>
         <span style="color:var(--gold);">${esc(pB)}: <span class="num" data-live-split-b>${fmtPct(m.split.activeB)}</span> (<span class="num" data-live-bills-b>${isFixed ? fmtMoney(m.transferB) : fmtMoney(m.jointBillsB)}</span>)</span>
       </div>
@@ -1427,9 +1428,9 @@ function renderSplitSliderCard(m, compact = false) {
 
       ${compact
       ? isFixed
-        ? `<div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;color:var(--ink2);margin-top:8px;padding-top:8px;border-top:1px dashed var(--paper3);">
-             <span>${esc(pA)} Transfer: ${valPillHtml({ kind: 'hh-fixed-a', val: m.transferA, small: true })}</span>
-             <span>${esc(pB)} Transfer: ${valPillHtml({ kind: 'hh-fixed-b', val: m.transferB, small: true })}</span>
+        ? `<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px;font-size:12px;color:var(--ink2);margin-top:8px;padding-top:8px;border-top:1px dashed var(--paper3);">
+             <span style="display:inline-flex;align-items:center;gap:5px;">${esc(pA)} Transfer: ${valPillHtml({ kind: 'hh-fixed-a', val: m.transferA, small: true })}</span>
+             <span style="display:inline-flex;align-items:center;gap:5px;">${esc(pB)} Transfer: ${valPillHtml({ kind: 'hh-fixed-b', val: m.transferB, small: true })}</span>
            </div>`
         : `<div style="display:flex;justify-content:space-between;font-size:12px;color:var(--ink2);margin-top:8px;padding-top:8px;border-top:1px dashed var(--paper3);">
              <span>${esc(pA)} Transfer: <strong class="num" data-live-transfer-a>${fmtMoney(m.netTransferA)}</strong></span>
@@ -1557,19 +1558,30 @@ function bindSplitSlider(rootEl) {
     const pct = Math.round(live.split.activeA * 100) / 100;
     state.splitUnlocked = true;
     if (isNext) {
+      const matchesCur =
+        (h.split_mode || 'custom') === 'custom' && Math.abs(pct - Number(h.partner_a_split ?? 0.5)) < 0.0004;
       await runMutation(
         {
           table: 'households',
           action: 'update',
           id: h.id,
-          payload: {
-            next_split_mode: 'custom',
-            next_partner_a_split: pct,
-            next_partner_a_joint_transfer: null,
-            next_partner_b_joint_transfer: null,
-          },
+          payload: matchesCur
+            ? {
+                next_split_mode: null,
+                next_partner_a_split: null,
+                next_partner_a_joint_transfer: null,
+                next_partner_b_joint_transfer: null,
+              }
+            : {
+                next_split_mode: 'custom',
+                next_partner_a_split: pct,
+                next_partner_a_joint_transfer: null,
+                next_partner_b_joint_transfer: null,
+              },
         },
-        `Next month split set to ${Math.round(pct * 100)}% / ${Math.round((1 - pct) * 100)}%`
+        matchesCur
+          ? `Next month split reset to ${Math.round(pct * 100)}% / ${Math.round((1 - pct) * 100)}%`
+          : `Next month split set to ${Math.round(pct * 100)}% / ${Math.round((1 - pct) * 100)}%`
       );
       return;
     }
@@ -1580,42 +1592,31 @@ function bindSplitSlider(rootEl) {
   });
 
   rootEl.querySelector('#split-preset-fixed')?.addEventListener('click', async () => {
+    const effectiveMode = isNext && h.next_split_mode ? h.next_split_mode : h.split_mode;
+    if (effectiveMode === 'fixed') {
+      state.splitUnlocked = false;
+      renderAll();
+      return;
+    }
     const live = getLiveModel();
     const seedA = Number(live.transferA.toFixed(2));
     const seedB = Number(live.transferB.toFixed(2));
     state.splitUnlocked = false;
     if (isNext) {
-      if ((h.split_mode || 'custom') === 'fixed') {
-        await runMutation(
-          {
-            table: 'households',
-            action: 'update',
-            id: h.id,
-            payload: {
-              next_split_mode: null,
-              next_partner_a_split: null,
-              next_partner_a_joint_transfer: null,
-              next_partner_b_joint_transfer: null,
-            },
+      await runMutation(
+        {
+          table: 'households',
+          action: 'update',
+          id: h.id,
+          payload: {
+            next_split_mode: 'fixed',
+            next_partner_a_split: null,
+            next_partner_a_joint_transfer: seedA,
+            next_partner_b_joint_transfer: seedB,
           },
-          'Next month reset to fixed transfers'
-        );
-      } else {
-        await runMutation(
-          {
-            table: 'households',
-            action: 'update',
-            id: h.id,
-            payload: {
-              next_split_mode: 'fixed',
-              next_partner_a_split: null,
-              next_partner_a_joint_transfer: seedA,
-              next_partner_b_joint_transfer: seedB,
-            },
-          },
-          'Next month set to fixed transfers'
-        );
-      }
+        },
+        'Next month set to fixed transfers'
+      );
       return;
     }
     await runMutation(

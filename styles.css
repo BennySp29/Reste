@@ -858,6 +858,7 @@ body.dark .badge.gold {
   border: 1px solid var(--paper3);
   border-radius: var(--rs);
   padding: 10px 11px;
+  min-width: 0;
 }
 
 .contrib-hdr {
@@ -940,6 +941,12 @@ body.dark .badge.gold {
   font-weight: 600;
   text-align: right;
   outline: none;
+}
+
+.contrib-box .inline-num-input {
+  width: 74px;
+  font-size: 12.5px;
+  padding: 3px 6px;
 }
 
 .inline-sign-btn {
