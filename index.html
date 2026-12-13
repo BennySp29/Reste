@@ -20,7 +20,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@500;700&family=Playfair+Display:ital,wght@0,600;0,700;1,600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=23" />
+  <link rel="stylesheet" href="./styles.css?v=24" />
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 </head>
 <body>
@@ -69,6 +69,19 @@
           <img src="./icon-192.png" alt="Reste logo" class="gate-logo" />
           <div class="gate-title">Reste</div>
           <div class="gate-sub">Restoring your permanent household ledger…</div>
+        </div>
+      </section>
+
+      <!-- Reconnect Gate -->
+      <section id="view-reconnect" class="gate-wrap hidden">
+        <div class="gate-hero">
+          <img src="./icon-192.png" alt="Reste logo" class="gate-logo" />
+          <div class="gate-title">Connection Issue</div>
+          <div class="gate-sub" id="reconnect-msg">Having trouble reaching the server right now — you are still signed in.</div>
+        </div>
+        <div class="card">
+          <button class="btn btn-primary btn-full" id="reconnect-retry-btn" type="button">Try Again</button>
+          <button class="btn btn-full" id="reconnect-signout-btn" type="button" style="margin-top:8px;">Switch Account</button>
         </div>
       </section>
 
@@ -262,6 +275,6 @@
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
-  <script type="module" src="./app.js?v=23"></script>
+  <script type="module" src="./app.js?v=24"></script>
 </body>
 </html>

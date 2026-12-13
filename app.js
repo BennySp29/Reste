@@ -13,9 +13,9 @@ import {
   getCycleRange,
   getNextCycleKey,
   hasNextSplitOverride,
-} from './budget-engine.js?v=23';
+} from './budget-engine.js?v=24';
 
-const APP_VERSION = '2.9.1';
+const APP_VERSION = '2.9.2';
 
 const SUPABASE_URL = 'https://rpegjcnwtsjdbqrxxzrm.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_3QFbL-uHbTadq5eQpUdDiA_hTicgtOL';
@@ -58,6 +58,7 @@ const state = {
   collapsedSections: loadCollapsedSections(),
   showShareCode: false,
   rollingOver: false,
+  loadingSession: false,
   authMode: 'login',
   passwordRecovery: false,
   darkMode: localStorage.getItem('reste_dark') === '1',
@@ -154,6 +155,61 @@ function toAuthEmail(identifier) {
   if (clean.includes('@')) return clean;
   const slug = clean.replace(/[^a-z0-9._-]/g, '');
   return slug ? `${slug}@users.reste.app` : '';
+}
+
+function hasStoredAuthSession() {
+  try {
+    const raw = localStorage.getItem('reste_supabase_auth');
+    if (!raw) return false;
+    const parsed = JSON.parse(raw);
+    return Boolean(parsed && typeof parsed.refresh_token === 'string' && parsed.refresh_token.length > 0);
+  } catch {
+    return false;
+  }
+}
+
+function isTransientAuthError(err) {
+  if (!navigator.onLine) return true;
+  if (!err) return false;
+  if (err.name === 'AuthRetryableFetchError') return true;
+  if (typeof err.status === 'number' && (err.status === 0 || err.status >= 500)) return true;
+  const msg = String(err.message || '');
+  return /failed to fetch|networkerror|network request failed|load failed|timeout|abort|unexpected token|50[0-9]|52[0-9]/i.test(msg);
+}
+
+function formatAuthError(err, mode) {
+  if (isTransientAuthError(err)) {
+    return !navigator.onLine
+      ? 'You appear to be offline. Reconnect and try again.'
+      : 'Temporary server connection issue — your account is safe. Please wait a moment and try again.';
+  }
+  const msg = String(err?.message || '');
+  if (mode === 'login') {
+    if (err?.status === 400 || /invalid login credentials|invalid_credentials/i.test(msg)) {
+      return 'Invalid username/email or password.';
+    }
+    return msg || 'Sign in failed. Please try again.';
+  }
+  if (mode === 'reset') {
+    if (err?.status === 429 || /rate limit/i.test(msg)) {
+      return 'Too many reset requests — please wait a minute and try again.';
+    }
+    return msg || 'Could not send reset link. Please try again.';
+  }
+  return msg || 'Authentication failed.';
+}
+
+function showReconnectGate(customMsg) {
+  const el = $('reconnect-msg');
+  if (el) {
+    el.textContent =
+      customMsg ||
+      (!navigator.onLine
+        ? 'You appear to be offline — you are still signed in.'
+        : 'Having trouble reaching the server right now — you are still signed in.');
+  }
+  teardownRealtime();
+  showView('reconnect');
 }
 
 async function checkPasswordPwned(password) {
@@ -372,84 +428,109 @@ function closeModal() {
 
 // ─── DATA LOADING & REALTIME SYNC ─────────────────────────────────────────────
 async function loadProfileAndHousehold() {
-  const { data: sessData } = await sb.auth.getSession();
-  const session = sessData?.session;
+  if (state.loadingSession) return;
+  state.loadingSession = true;
+  try {
+    const { data: sessData, error: sessErr } = await sb.auth.getSession();
+    const session = sessData?.session;
 
-  if (state.passwordRecovery) {
-    state.user = session?.user || null;
-    teardownRealtime();
-    showView('recovery');
-    return;
-  }
-
-  if (!session?.user) {
-    state.user = null;
-    state.profile = null;
-    state.household = null;
-    teardownRealtime();
-    showView('auth');
-    return;
-  }
-
-  state.user = session.user;
-  loadOfflineQueue();
-
-  let { data: prof } = await sb
-    .from('profiles')
-    .select('*')
-    .eq('id', session.user.id)
-    .maybeSingle();
-
-  if (!prof) {
-    const meta = session.user.user_metadata || {};
-    const uname = String(meta.username || session.user.email?.split('@')[0] || 'member')
-      .toLowerCase()
-      .replace(/[^a-z0-9_-]/g, '');
-    const { data: created } = await sb
-      .from('profiles')
-      .upsert({
-        id: session.user.id,
-        username: uname || `user_${session.user.id.slice(0, 6)}`,
-        display_name: meta.display_name || uname || 'Member',
-        email: meta.contact_email || '',
-      })
-      .select()
-      .single();
-    prof = created;
-  }
-
-  state.profile = prof;
-  $('setup-user-name').textContent = prof?.display_name || prof?.username || 'friend';
-
-  let householdId = prof?.active_household_id || null;
-  if (!householdId) {
-    const { data: memberships } = await sb
-      .from('household_members')
-      .select('household_id')
-      .eq('user_id', session.user.id)
-      .limit(1);
-    if (memberships?.length) {
-      householdId = memberships[0].household_id;
-      await sb.from('profiles').update({ active_household_id: householdId }).eq('id', session.user.id);
+    if (state.passwordRecovery) {
+      state.user = session?.user || null;
+      teardownRealtime();
+      showView('recovery');
+      return;
     }
-  }
 
-  if (!householdId) {
-    state.household = null;
-    teardownRealtime();
-    showView('household-setup');
-    return;
-  }
+    if (!session?.user) {
+      if (isTransientAuthError(sessErr) || hasStoredAuthSession()) {
+        showReconnectGate();
+        return;
+      }
+      state.user = null;
+      state.profile = null;
+      state.household = null;
+      teardownRealtime();
+      showView('auth');
+      return;
+    }
 
-  await fetchHouseholdData(householdId);
-  await maybeRunCycleRollover();
-  if (session?.access_token) {
-    await sb.realtime.setAuth(session.access_token);
+    state.user = session.user;
+    loadOfflineQueue();
+
+    let { data: prof, error: profErr } = await sb
+      .from('profiles')
+      .select('*')
+      .eq('id', session.user.id)
+      .maybeSingle();
+
+    if (profErr && isTransientAuthError(profErr)) throw profErr;
+
+    if (!prof) {
+      const meta = session.user.user_metadata || {};
+      const uname = String(meta.username || session.user.email?.split('@')[0] || 'member')
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]/g, '');
+      const { data: created, error: createErr } = await sb
+        .from('profiles')
+        .upsert({
+          id: session.user.id,
+          username: uname || `user_${session.user.id.slice(0, 6)}`,
+          display_name: meta.display_name || uname || 'Member',
+          email: meta.contact_email || '',
+        })
+        .select()
+        .single();
+      if (createErr && isTransientAuthError(createErr)) throw createErr;
+      prof = created;
+    }
+
+    state.profile = prof;
+    $('setup-user-name').textContent = prof?.display_name || prof?.username || 'friend';
+
+    let householdId = prof?.active_household_id || null;
+    if (!householdId) {
+      const { data: memberships, error: memErr } = await sb
+        .from('household_members')
+        .select('household_id')
+        .eq('user_id', session.user.id)
+        .limit(1);
+      if (memErr && isTransientAuthError(memErr)) throw memErr;
+      if (memberships?.length) {
+        householdId = memberships[0].household_id;
+        await sb.from('profiles').update({ active_household_id: householdId }).eq('id', session.user.id);
+      }
+    }
+
+    if (!householdId) {
+      state.household = null;
+      teardownRealtime();
+      showView('household-setup');
+      return;
+    }
+
+    const ok = await fetchHouseholdData(householdId);
+    if (!ok) return;
+    await maybeRunCycleRollover();
+    if (session?.access_token) {
+      await sb.realtime.setAuth(session.access_token);
+    }
+    setupRealtime(householdId);
+    await flushOfflineQueue();
+    showView('app');
+    renderAll();
+  } catch (err) {
+    if (isTransientAuthError(err) || hasStoredAuthSession()) {
+      showReconnectGate();
+    } else {
+      state.user = null;
+      state.profile = null;
+      state.household = null;
+      teardownRealtime();
+      showView('auth');
+    }
+  } finally {
+    state.loadingSession = false;
   }
-  setupRealtime(householdId);
-  await flushOfflineQueue();
-  showView('app');
-  renderAll();
 }
 
 async function maybeRunCycleRollover() {
@@ -510,9 +591,13 @@ async function fetchHouseholdData(householdId) {
   ]);
 
   if (hhRes.error || !hhRes.data) {
+    if (hhRes.error && isTransientAuthError(hhRes.error)) {
+      if (state.household) return false;
+      throw hhRes.error;
+    }
     state.household = null;
     showView('household-setup');
-    return;
+    return false;
   }
 
   const profMap = Object.fromEntries((profsRes.data || []).map((p) => [p.id, p]));
@@ -531,6 +616,7 @@ async function fetchHouseholdData(householdId) {
 
   $('topbar-sub').textContent = state.household.name;
   updateSyncBar();
+  return true;
 }
 
 let refreshDebounce = null;
@@ -949,7 +1035,9 @@ async function importJSONBackup(file) {
 
 // ─── VIEW SWITCHING ───────────────────────────────────────────────────────────
 function showView(view) {
-  ['view-loading', 'view-auth', 'view-recovery', 'view-household-setup'].forEach((id) => $(id).classList.add('hidden'));
+  ['view-loading', 'view-reconnect', 'view-auth', 'view-recovery', 'view-household-setup'].forEach((id) =>
+    $(id)?.classList.add('hidden')
+  );
   ['panel-overview', 'panel-joint', 'panel-spend', 'panel-personal', 'panel-household'].forEach((id) =>
     $(id).classList.remove('active')
   );
@@ -960,7 +1048,10 @@ function showView(view) {
   updateSyncBar();
 
   if (view === 'loading') $('view-loading').classList.remove('hidden');
-  else if (view === 'auth') {
+  else if (view === 'reconnect') {
+    $('topbar-sub').textContent = 'Reconnecting…';
+    $('view-reconnect')?.classList.remove('hidden');
+  } else if (view === 'auth') {
     $('topbar-sub').textContent = 'Household Budget Planner';
     $('view-auth').classList.remove('hidden');
   } else if (view === 'recovery') {
@@ -4179,11 +4270,11 @@ function bindGlobalEvents() {
         }
       } else {
         const { error } = await sb.auth.signInWithPassword({ email, password });
-        if (error) throw new Error('Invalid username/email or password.');
+        if (error) throw error;
       }
       await loadProfileAndHousehold();
     } catch (err) {
-      setBanner('auth-msg', err?.message || 'Authentication failed.');
+      setBanner('auth-msg', formatAuthError(err, state.authMode));
     } finally {
       btn.disabled = false;
     }
@@ -4273,6 +4364,31 @@ function bindGlobalEvents() {
     await loadProfileAndHousehold();
   });
 
+  $('reconnect-retry-btn')?.addEventListener('click', async () => {
+    const btn = $('reconnect-retry-btn');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Reconnecting…';
+    }
+    try {
+      await loadProfileAndHousehold();
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = 'Try Again';
+      }
+    }
+  });
+
+  $('reconnect-signout-btn')?.addEventListener('click', async () => {
+    await sb.auth.signOut({ scope: 'local' }).catch(() => {});
+    state.user = null;
+    state.profile = null;
+    state.household = null;
+    teardownRealtime();
+    showView('auth');
+  });
+
   sb.auth.onAuthStateChange((event, session) => {
     if (session?.access_token) {
       sb.realtime.setAuth(session.access_token);
@@ -4282,6 +4398,10 @@ function bindGlobalEvents() {
       state.user = session?.user || null;
       teardownRealtime();
       showView('recovery');
+      return;
+    }
+    if ((event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') && session?.user && !state.household && !state.passwordRecovery) {
+      loadProfileAndHousehold();
     }
   });
 
@@ -4291,6 +4411,7 @@ function bindGlobalEvents() {
     flushOfflineQueue();
     ensureRealtimeConnected();
     if (state.household) scheduleRefresh();
+    else if (!$('view-reconnect')?.classList.contains('hidden')) loadProfileAndHousehold();
   });
 
   window.addEventListener('offline', () => {
@@ -4299,10 +4420,13 @@ function bindGlobalEvents() {
   });
 
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && state.household && navigator.onLine) {
+    if (document.visibilityState !== 'visible' || !navigator.onLine) return;
+    if (state.household) {
       ensureRealtimeConnected();
       maybeRunCycleRollover();
       scheduleRefresh();
+    } else if (!$('view-reconnect')?.classList.contains('hidden')) {
+      loadProfileAndHousehold();
     }
   });
 }
