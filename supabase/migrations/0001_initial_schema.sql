@@ -117,6 +117,7 @@ CREATE TABLE IF NOT EXISTS public.budget_items (
     archived_cycle TEXT NOT NULL DEFAULT '',
     notes TEXT NOT NULL DEFAULT '',
     start_cycle TEXT NOT NULL DEFAULT '',
+    end_cycle TEXT NOT NULL DEFAULT '',
     sort_order INTEGER NOT NULL DEFAULT 0,
     updated_by_name TEXT NOT NULL DEFAULT '',
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -844,10 +845,16 @@ BEGIN
     END LOOP;
 
     UPDATE public.budget_items
-       SET archived_cycle = v_prev
+       SET archived_cycle = v_prev,
+           next_amount = NULL,
+           next_partner_a_amount = NULL,
+           next_partner_b_amount = NULL
      WHERE household_id = p_household_id
-       AND section = 'personal_budgeted'
        AND COALESCE(archived_cycle, '') = ''
+       AND (
+           section = 'personal_budgeted'
+           OR (COALESCE(end_cycle, '') <> '' AND end_cycle <= v_prev)
+       )
        AND (COALESCE(start_cycle, '') = '' OR start_cycle <= v_prev);
 
     UPDATE public.budget_items

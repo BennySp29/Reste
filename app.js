@@ -3,6 +3,7 @@ import {
   DEFAULT_INCOME_CATEGORIES,
   FREQUENCY_OPTIONS,
   buildArchiveAndInsights,
+  buildPotSpendSeries,
   clampPayday,
   computeBudgetModel,
   computeMonthlyAmount,
@@ -13,9 +14,9 @@ import {
   getCycleRange,
   getNextCycleKey,
   hasNextSplitOverride,
-} from './budget-engine.js?v=24';
+} from './budget-engine.js?v=25';
 
-const APP_VERSION = '2.9.2';
+const APP_VERSION = '3.0';
 
 const SUPABASE_URL = 'https://rpegjcnwtsjdbqrxxzrm.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_3QFbL-uHbTadq5eQpUdDiA_hTicgtOL';
@@ -51,8 +52,11 @@ const state = {
   viewCycle: 'current',
   personalScope: 'partner_a',
   jointFilterCat: 'All',
+  personalFilterCat: 'All',
   jointSearch: '',
   selectedPieCat: null,
+  spendChartPot: 'ALL',
+  spendChartCycle: null,
   splitUnlocked: false,
   expandedNotices: {},
   collapsedSections: loadCollapsedSections(),
@@ -985,6 +989,7 @@ async function importJSONBackup(file) {
     archived_cycle: it.archived_cycle || '',
     notes: it.notes || '',
     start_cycle: it.start_cycle || '',
+    end_cycle: it.end_cycle || '',
     sort_order: Number(it.sort_order || 0),
     updated_by_name: actorName,
   }));
@@ -1090,6 +1095,199 @@ function getIncomeCategories() {
   return Array.isArray(custom) && custom.length ? custom : DEFAULT_INCOME_CATEGORIES;
 }
 
+async function addCustomCategory(name, isIncome = false) {
+  const h = state.household;
+  const clean = String(name || '').trim();
+  if (!h || !clean) return null;
+  const current = isIncome ? getIncomeCategories() : getExpenseCategories();
+  const existing = current.find((c) => c.toLowerCase() === clean.toLowerCase());
+  if (existing) return existing;
+  const nextCats = [...current, clean].sort((a, b) => a.localeCompare(b));
+  const field = isIncome ? 'income_categories' : 'expense_categories';
+  await runMutation(
+    { table: 'households', action: 'update', id: h.id, payload: { [field]: nextCats } },
+    `Added category "${clean}"`
+  );
+  return clean;
+}
+
+function fmtChartTick(val, currency) {
+  const n = Math.round(Number(val || 0));
+  if (n >= 1000) {
+    const k = n / 1000;
+    return `${currency}${k >= 10 ? k.toFixed(0) : k.toFixed(1).replace(/\.0$/, '')}k`;
+  }
+  return `${currency}${n}`;
+}
+
+function renderPotSpendChartHtml(series, selectedCycleKey, prefix = 'spchart') {
+  const currency = state.household?.currency || '£';
+  const pts = series?.points || [];
+  const pots = series?.potNames || [];
+  if (!pts.length) {
+    return '<div class="empty-note">Add a budgeted pot and log receipts to track monthly trends.</div>';
+  }
+
+  const activeCycle =
+    pts.find((p) => p.cycleKey === selectedCycleKey) || pts[pts.length - 1];
+  const W = 340;
+  const H = 165;
+  const padL = 44;
+  const padR = 12;
+  const padT = 14;
+  const padB = 26;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const maxVal = Math.max(10, Number(series.maxVal || 10) * 1.12);
+  const yOf = (v) => padT + plotH - (Math.max(0, Number(v || 0)) / maxVal) * plotH;
+
+  const gridTicks = [0, maxVal / 2, maxVal];
+  const gridHtml = gridTicks
+    .map((tick) => {
+      const y = yOf(tick).toFixed(1);
+      return `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" class="chart-grid-line" />
+        <text x="${padL - 5}" y="${(Number(y) + 3).toFixed(1)}" text-anchor="end" class="chart-axis-lbl">${esc(fmtChartTick(tick, currency))}</text>`;
+    })
+    .join('');
+
+  const slotW = plotW / Math.max(1, pts.length);
+  const barW = Math.min(34, Math.max(12, slotW * 0.56));
+  const barsHtml = pts
+    .map((pt, idx) => {
+      const cx = padL + slotW * idx + slotW / 2;
+      const bx = cx - barW / 2;
+      const by = yOf(pt.spent);
+      const bh = Math.max(pt.spent > 0 ? 3 : 1.5, padT + plotH - by);
+      const isSelected = pt.cycleKey === activeCycle.cycleKey;
+      const dim = pts.length > 1 && !isSelected;
+      const fill = pt.over ? 'var(--red)' : pt.isCurrent ? '#2b8a74' : 'var(--emerald)';
+      return `
+        <g class="chart-bar-group${dim ? ' dim' : ''}" data-${prefix}-cycle="${esc(pt.cycleKey)}">
+          <rect x="${(padL + slotW * idx).toFixed(1)}" y="${padT}" width="${slotW.toFixed(1)}" height="${plotH + padB}" fill="transparent" />
+          <rect x="${bx.toFixed(1)}" y="${by.toFixed(1)}" width="${barW.toFixed(1)}" height="${bh.toFixed(1)}" rx="4" fill="${fill}" />
+          <text x="${cx.toFixed(1)}" y="${H - 8}" text-anchor="middle" class="chart-axis-lbl${isSelected ? ' active' : ''}">${esc(pt.axisLabel)}</text>
+        </g>`;
+    })
+    .join('');
+
+  const budgetPts = pts
+    .map((pt, idx) => {
+      if (pt.budget <= 0) return null;
+      const cx = padL + slotW * idx + slotW / 2;
+      const y = yOf(pt.budget);
+      return { cx, y };
+    })
+    .filter(Boolean);
+
+  const budgetLineHtml =
+    budgetPts.length === 1
+      ? `<line x1="${padL}" y1="${budgetPts[0].y.toFixed(1)}" x2="${W - padR}" y2="${budgetPts[0].y.toFixed(1)}" class="chart-budget-line" />`
+      : budgetPts.length > 1
+        ? `<polyline points="${budgetPts.map((p) => `${p.cx.toFixed(1)},${p.y.toFixed(1)}`).join(' ')}" class="chart-budget-line" />`
+        : '';
+
+  const diff = activeCycle.budget - activeCycle.spent;
+  const statusTxt =
+    activeCycle.budget > 0
+      ? diff >= 0
+        ? `${fmtMoney(diff)} left`
+        : `<span class="over-txt">${fmtMoney(Math.abs(diff))} over</span>`
+      : '';
+
+  const potChipsHtml = pots.length
+    ? `<div class="chip-strip" style="margin-bottom:8px;">
+         <button type="button" class="chip chip-sm ${series.selectedPot === 'ALL' ? 'on' : ''}" data-${prefix}-pot="ALL">All Pots</button>
+         ${pots
+           .map(
+             (pn) =>
+               `<button type="button" class="chip chip-sm ${series.selectedPot === pn ? 'on' : ''}" data-${prefix}-pot="${esc(pn)}">${esc(pn)}</button>`
+           )
+           .join('')}
+       </div>`
+    : '';
+
+  return `
+    ${potChipsHtml}
+    <div class="spend-chart-wrap">
+      <svg viewBox="0 0 ${W} ${H}" class="spend-chart-svg" role="img" aria-label="Budgeted spending trend chart">
+        ${gridHtml}
+        ${barsHtml}
+        ${budgetLineHtml}
+      </svg>
+      <div class="spend-chart-callout">
+        <span><strong>${esc(activeCycle.fullLabel)}</strong>${activeCycle.isCurrent ? ' (live)' : ''}</span>
+        <span class="num"><strong>${fmtMoney(activeCycle.spent)}</strong>${activeCycle.budget > 0 ? ` / ${fmtMoney(activeCycle.budget)}` : ''}${statusTxt ? ` · ${statusTxt}` : ''}</span>
+      </div>
+      <div class="spend-chart-legend">
+        <span class="chart-legend-item"><span class="chart-legend-swatch" style="background:var(--emerald);"></span>Spent</span>
+        <span class="chart-legend-item"><span class="chart-legend-swatch" style="background:var(--red);"></span>Over</span>
+        <span class="chart-legend-item"><span class="chart-legend-dash"></span>Budget</span>
+      </div>
+    </div>`;
+}
+
+function bindPotSpendChart(rootEl, prefix, { onSelectPot, onSelectCycle }) {
+  if (!rootEl) return;
+  rootEl.querySelectorAll(`[data-${prefix}-pot]`).forEach((btn) =>
+    btn.addEventListener('click', () => onSelectPot?.(btn.getAttribute(`data-${prefix}-pot`)))
+  );
+  rootEl.querySelectorAll(`[data-${prefix}-cycle]`).forEach((g) =>
+    g.addEventListener('click', () => onSelectCycle?.(g.getAttribute(`data-${prefix}-cycle`)))
+  );
+}
+
+function renderEndedNextCard(endedList, scopeFilter) {
+  const list = (Array.isArray(endedList) ? endedList : []).filter((i) => i.scope === scopeFilter);
+  if (!list.length) return '';
+  const rowsHtml = list
+    .map((item) => {
+      const displayAmt =
+        item.section === 'income'
+          ? Number(item.amount || 0) + Number(item.partner_a_amount || 0) + Number(item.partner_b_amount || 0)
+          : item.section === 'prepayment'
+            ? computeMonthlyAmount(item.raw_cost ?? item.amount, item.frequency || 'monthly')
+            : Number(item.amount || 0);
+      return `
+        <div class="ended-next-row">
+          <div class="item-main">
+            <div class="item-name">
+              <span>${esc(item.name)}</span>
+              <span class="badge">${esc(SECTION_LABELS[item.section] || 'Item')}</span>
+            </div>
+            <div class="item-sub"><span>${fmtMoney(displayAmt)}/mo · Ends after this month</span></div>
+          </div>
+          <button type="button" class="btn btn-sm" data-restore-next-item="${item.id}">Restore</button>
+        </div>`;
+    })
+    .join('');
+
+  return `
+    <div class="card ended-next-card">
+      <div class="sec-hdr" style="margin-bottom:4px;">
+        <div>
+          <div class="sec-title">Removed from Next Month (${list.length})</div>
+          <div class="sec-sub">Still active this month · won't carry into next month</div>
+        </div>
+      </div>
+      ${rowsHtml}
+    </div>`;
+}
+
+function bindEndedNextActions(rootEl) {
+  if (!rootEl) return;
+  rootEl.querySelectorAll('[data-restore-next-item]').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      const id = btn.dataset.restoreNextItem;
+      const item = state.items.find((i) => i.id === id);
+      if (!item) return;
+      await runMutation(
+        { table: 'budget_items', action: 'update', id, payload: { end_cycle: '' } },
+        `Restored ${item.name} for next month`
+      );
+    })
+  );
+}
+
 function updateCycleSwitcher(curModel) {
   const bar = $('cycle-switcher-bar');
   if (!bar) return;
@@ -1113,6 +1311,8 @@ function updateCycleSwitcher(curModel) {
   const myChanged =
     (curModel.nextMonthPreview?.changedJoint?.length || 0) +
     ((isMeB ? curModel.nextMonthPreview?.changedPersonalB?.length : curModel.nextMonthPreview?.changedPersonalA?.length) || 0) +
+    (curModel.nextMonthPreview?.endingJoint?.length || 0) +
+    ((isMeB ? curModel.nextMonthPreview?.endingPersonalB?.length : curModel.nextMonthPreview?.endingPersonalA?.length) || 0) +
     (curModel.nextMonthPreview?.splitChangedNext ? 1 : 0);
   const plannedCount = (curModel.upcomingJointItems?.length || 0) + myUpcoming + myChanged;
 
@@ -2058,10 +2258,13 @@ function renderJoint(m) {
           : '';
         const prepTarget = !isNext && isPrepayment ? computePrepaymentTarget(item) : null;
         const isAutoPaid = Boolean(item.is_auto_paid);
+        const curCycleKey = m.activeCycleKey || getCurrentCycleKey(h.payday_day);
+        const isEndingNext = !isNext && Boolean(item.end_cycle && item.end_cycle <= curCycleKey);
         const curRawVal = isPrepayment
           ? Number(item.raw_cost !== null && item.raw_cost !== undefined ? item.raw_cost : item.amount || 0)
           : Number(item.amount || 0);
         const hasNextAmt =
+          !isEndingNext &&
           item.next_amount !== null &&
           item.next_amount !== undefined &&
           item.next_amount !== '' &&
@@ -2087,7 +2290,7 @@ function renderJoint(m) {
               ${isPrepayment ? `<span class="badge gold">${esc(freqLbl)}</span>` : ''}
               ${isNext
                 ? `${item._isFutureNew ? '<span class="badge gold">New</span>' : ''}`
-                : `${isAutoPaid ? '<span class="badge emerald">Auto</span>' : ''}${hasNextAmt ? `<span class="badge gold">Next: ${fmtMoney(nextBadgeAmt)}</span>` : ''}`
+                : `${isAutoPaid ? '<span class="badge emerald">Auto</span>' : ''}${isEndingNext ? '<span class="badge red">Ends this month</span>' : hasNextAmt ? `<span class="badge gold">Next: ${fmtMoney(nextBadgeAmt)}</span>` : ''}`
               }
             </div>
             <div class="item-sub">
@@ -2121,8 +2324,11 @@ function renderJoint(m) {
         const nextJ = hasVal(item.next_amount) ? Number(item.next_amount) : curJ;
         const nextA = hasVal(item.next_partner_a_amount) ? Number(item.next_partner_a_amount) : curA;
         const nextB = hasVal(item.next_partner_b_amount) ? Number(item.next_partner_b_amount) : curB;
+        const curCycleKey = m.activeCycleKey || getCurrentCycleKey(h.payday_day);
+        const isEndingNext = !isNext && Boolean(item.end_cycle && item.end_cycle <= curCycleKey);
         const hasNextIncome =
           !isNext &&
+          !isEndingNext &&
           ((hasVal(item.next_amount) && Math.abs(nextJ - curJ) > 0.004) ||
             (hasVal(item.next_partner_a_amount) && Math.abs(nextA - curA) > 0.004) ||
             (hasVal(item.next_partner_b_amount) && Math.abs(nextB - curB) > 0.004));
@@ -2139,7 +2345,7 @@ function renderJoint(m) {
                 <span class="badge emerald">${esc(item.category)}</span>
                 ${isNext && item._isFutureNew ? '<span class="badge gold">New</span>' : ''}
                 ${isNext && item._isNextOverride ? '<span class="badge gold">Next</span>' : ''}
-                ${hasNextIncome ? `<span class="badge gold">Next: ${fmtMoney(nextRowTotal)}</span>` : ''}
+                ${isEndingNext ? '<span class="badge red">Ends this month</span>' : hasNextIncome ? `<span class="badge gold">Next: ${fmtMoney(nextRowTotal)}</span>` : ''}
               </div>
               <div class="item-sub" style="align-items:center;margin-top:4px;">
                 <span>Joint</span> ${valPillHtml({ kind: 'item-amount', id: item.id, val: item.amount || 0, small: true })}
@@ -2189,14 +2395,15 @@ function renderJoint(m) {
       hasFilterTargets
         ? `<div class="fg" style="margin-bottom:10px;">
              <input class="fi" id="joint-search-input" type="search" placeholder="Search bills, income, pots…" value="${esc(state.jointSearch)}" />
-           </div>
-           <div class="chip-strip">
-             ${[...usedCats]
-             .map((c) => `<button class="chip ${state.jointFilterCat === c ? 'on' : ''}" data-cat-chip="${esc(c)}" type="button">${esc(c)}</button>`)
-             .join('')}
            </div>`
         : ''
     }
+    <div class="chip-strip">
+      ${[...usedCats]
+        .map((c) => `<button class="chip ${state.jointFilterCat === c ? 'on' : ''}" data-cat-chip="${esc(c)}" type="button">${esc(c)}</button>`)
+        .join('')}
+      <button class="chip chip-action" id="joint-add-cat-chip" type="button">+ Category</button>
+    </div>
 
     <div class="card">
       <div class="sec-hdr sec-hdr-toggle ${incCol ? 'collapsed' : ''}" data-toggle-sec="joint:income" data-sec-def="1">
@@ -2265,6 +2472,8 @@ function renderJoint(m) {
         <span>${esc(pB)}'s share (<span data-live-split-b>${fmtPct(m.split.activeB)}</span>): <strong class="num" data-live-bills-b>${fmtMoney(m.jointBillsB)}</strong></span>
       </div>
     </div>
+
+    ${isNext ? renderEndedNextCard(m.endedNextItems, 'joint') : ''}
   `;
 
   $('joint-search-input')?.addEventListener('input', (e) => {
@@ -2282,6 +2491,8 @@ function renderJoint(m) {
       renderJoint(m);
     })
   );
+  $('joint-add-cat-chip')?.addEventListener('click', () => openCategoriesModal());
+  bindEndedNextActions($('panel-joint'));
   bindSectionToggles($('panel-joint'));
   bindUnpaidNotices($('panel-joint'));
   bindSplitSlider($('panel-joint'));
@@ -2410,6 +2621,24 @@ function renderSpend(m, activeMonth) {
       </form>
     </div>
 
+    ${(() => {
+      const series = buildPotSpendSeries(h, state.items, state.spendLogs, state.snapshots, currentCycleKey, state.spendChartPot, 6);
+      if (state.spendChartPot !== 'ALL' && !series.potNames.includes(state.spendChartPot)) {
+        state.spendChartPot = 'ALL';
+      }
+      const trendCol = isSectionCollapsed('spend:trend', false);
+      return `
+      <div class="card">
+        <div class="sec-hdr sec-hdr-toggle ${trendCol ? 'collapsed' : ''}" data-toggle-sec="spend:trend" data-sec-def="0">
+          <div>
+            <div class="sec-title-row"><span class="sec-chevron">▾</span><span class="sec-title">Budgeted Spend Trend</span></div>
+            <div class="sec-sub">${trendCol ? `Avg ${fmtMoney(series.avgSpent)}/mo across ${series.points.length} month(s)` : 'Compare monthly spending against your budget'}</div>
+          </div>
+        </div>
+        ${trendCol ? '' : `<div id="spend-trend-chart">${renderPotSpendChartHtml(series, state.spendChartCycle, 'spchart')}</div>`}
+      </div>`;
+    })()}
+
     <div class="card">
       <div class="sec-hdr">
         <div>
@@ -2517,6 +2746,17 @@ function renderSpend(m, activeMonth) {
       if (log) openSpendModal(log);
     })
   );
+  bindSectionToggles($('panel-spend'));
+  bindPotSpendChart($('panel-spend'), 'spchart', {
+    onSelectPot: (potVal) => {
+      state.spendChartPot = potVal || 'ALL';
+      renderSpend(m, activeMonth);
+    },
+    onSelectCycle: (cycleVal) => {
+      state.spendChartCycle = cycleVal;
+      renderSpend(m, activeMonth);
+    },
+  });
   attachInlineEditors($('panel-spend'));
 }
 
@@ -2532,7 +2772,21 @@ function renderPersonal(m) {
   const optKind = isA ? 'hh-opt-a' : 'hh-opt-b';
 
   const isNext = Boolean(m.isNextMonth);
+  const curCycleKey = m.activeCycleKey || getCurrentCycleKey(h.payday_day);
+  const allPersonalItems = [...p.budgeted, ...p.debts, ...p.bills, ...p.savings];
+  const usedPersonalCats = new Set(['All']);
+  allPersonalItems.forEach((i) => {
+    if (i.category) usedPersonalCats.add(i.category);
+  });
+  if (!usedPersonalCats.has(state.personalFilterCat)) {
+    state.personalFilterCat = 'All';
+  }
+  const personalFiltering = state.personalFilterCat !== 'All';
+
   const renderSection = (title, sub, sectionKey, items, showActual = false) => {
+    const filteredItems = personalFiltering
+      ? items.filter((i) => i.category === state.personalFilterCat)
+      : items;
     const showAct = !isNext && showActual;
     const subtotal = items.reduce((s, i) => s + Number(i.amount || 0), 0);
     const actualSum = items.reduce((s, i) => s + Number(i.actual_amount || 0), 0);
@@ -2544,7 +2798,7 @@ function renderPersonal(m) {
     const isPB = sectionKey === 'personal_budgeted';
     const secKey = `personal:${sectionKey}`;
     const defCol = items.length === 0 && !isPB;
-    const isCollapsed = isSectionCollapsed(secKey, defCol);
+    const isCollapsed = !personalFiltering && isSectionCollapsed(secKey, defCol);
 
     return `
     <div class="card">
@@ -2589,13 +2843,15 @@ function renderPersonal(m) {
             : ''
           }
           <div class="item-list">
-            ${items.length
-            ? items
+            ${filteredItems.length
+            ? filteredItems
               .map((item) => {
                 const amt = Number(item.amount || 0);
                 const isCredit = amt < 0;
                 const isAutoPaid = Boolean(item.is_auto_paid);
+                const isEndingNext = !isNext && Boolean(item.end_cycle && item.end_cycle <= curCycleKey);
                 const hasNextAmt =
+                  !isEndingNext &&
                   item.next_amount !== null &&
                   item.next_amount !== undefined &&
                   item.next_amount !== '' &&
@@ -2615,7 +2871,7 @@ function renderPersonal(m) {
                             ${isCredit ? '<span class="badge emerald">Credit / Pot</span>' : ''}
                             ${isNext
                               ? `${item._isFutureNew ? '<span class="badge gold">New</span>' : ''}`
-                              : `${isAutoPaid ? '<span class="badge emerald">Auto</span>' : item.is_paid ? '<span class="badge emerald">Finished</span>' : ''}${hasNextAmt ? `<span class="badge gold">Next: ${fmtMoney(item.next_amount)}</span>` : ''}`
+                              : `${isAutoPaid ? '<span class="badge emerald">Auto</span>' : item.is_paid ? '<span class="badge emerald">Finished</span>' : ''}${isEndingNext ? '<span class="badge red">Ends this month</span>' : hasNextAmt ? `<span class="badge gold">Next: ${fmtMoney(item.next_amount)}</span>` : ''}`
                             }
                           </div>
                           ${showAct
@@ -2688,10 +2944,18 @@ function renderPersonal(m) {
       </div>
     </div>
 
+    <div class="chip-strip">
+      ${[...usedPersonalCats]
+        .map((c) => `<button class="chip ${state.personalFilterCat === c ? 'on' : ''}" data-personal-cat-chip="${esc(c)}" type="button">${esc(c)}</button>`)
+        .join('')}
+      <button class="chip chip-action" id="personal-add-cat-chip" type="button">+ Category</button>
+    </div>
+
     ${renderSection('Personal Budgeted Items', isNext ? 'Scheduled for next month · Clears monthly after payday' : 'Auto-clears each month · Use Credit (−) for pots/reimbursements', 'personal_budgeted', p.budgeted, true)}
     ${renderSection('Debt Repayment', 'Personal credit cards & loans', 'debt', p.debts, true)}
     ${renderSection('Personal Bills', 'Direct debits, phone & subscriptions', 'personal_bill', p.bills, false)}
     ${renderSection('Savings & Investments', 'Monthly transfers & pots', 'savings', p.savings, false)}
+    ${isNext ? renderEndedNextCard(m.endedNextItems, scope) : ''}
   `;
 
   // Quick-add form inside Personal Budgeted Items
@@ -2750,6 +3014,14 @@ function renderPersonal(m) {
     showToast(`Cleared ${finished.length} finished item(s)`);
   });
 
+  $('panel-personal').querySelectorAll('[data-personal-cat-chip]').forEach((b) =>
+    b.addEventListener('click', () => {
+      state.personalFilterCat = b.dataset.personalCatChip;
+      renderPersonal(m);
+    })
+  );
+  $('personal-add-cat-chip')?.addEventListener('click', () => openCategoriesModal());
+  bindEndedNextActions($('panel-personal'));
   bindSectionToggles($('panel-personal'));
   bindUnpaidNotices($('panel-personal'));
   bindItemActions('panel-personal');
@@ -3155,8 +3427,9 @@ function openItemModal(itemOrTemplate) {
               <input class="fi num" id="nim-pb" type="number" step="0.01" inputmode="decimal" value="${initB}" required />
             </div>
           </div>
-          <div class="sheet-actions">
-            ${hasAnyOverride ? '<button class="btn" id="nim-reset-btn" type="button" style="margin-right:auto;">Reset to This Month</button>' : ''}
+          <div class="sheet-actions" style="flex-wrap:wrap;">
+            <button class="btn btn-danger" id="nim-remove-next-btn" type="button" style="margin-right:auto;">Remove for Next Month</button>
+            ${hasAnyOverride ? '<button class="btn" id="nim-reset-btn" type="button">Reset</button>' : ''}
             <button class="btn" id="nim-cancel-btn" type="button">Cancel</button>
             <button class="btn btn-primary" type="submit">Save Next Month</button>
           </div>
@@ -3164,6 +3437,18 @@ function openItemModal(itemOrTemplate) {
       `;
 
       $('nim-cancel-btn').addEventListener('click', closeModal);
+      $('nim-remove-next-btn')?.addEventListener('click', async () => {
+        closeModal();
+        await runMutation(
+          {
+            table: 'budget_items',
+            action: 'update',
+            id: itemOrTemplate.id,
+            payload: { end_cycle: curCycleKey, next_amount: null, next_partner_a_amount: null, next_partner_b_amount: null },
+          },
+          `Removed ${itemOrTemplate.name} from next month (stays in this month)`
+        );
+      });
       $('nim-reset-btn')?.addEventListener('click', async () => {
         closeModal();
         await runMutation(
@@ -3221,8 +3506,9 @@ function openItemModal(itemOrTemplate) {
             ${signedAmtInputHtml({ id: 'nim-amt', val: initVal, required: true })}
           </div>
           ${isPrep ? '<div class="sec-sub" id="nim-prep-preview" style="margin-bottom:12px;"></div>' : ''}
-          <div class="sheet-actions">
-            ${hasOverride ? `<button class="btn" id="nim-reset-btn" type="button" style="margin-right:auto;">Reset to ${fmtMoney(curVal)}</button>` : ''}
+          <div class="sheet-actions" style="flex-wrap:wrap;">
+            <button class="btn btn-danger" id="nim-remove-next-btn" type="button" style="margin-right:auto;">Remove for Next Month</button>
+            ${hasOverride ? `<button class="btn" id="nim-reset-btn" type="button">Reset</button>` : ''}
             <button class="btn" id="nim-cancel-btn" type="button">Cancel</button>
             <button class="btn btn-primary" type="submit">Save Next Month</button>
           </div>
@@ -3242,6 +3528,18 @@ function openItemModal(itemOrTemplate) {
       }
 
       $('nim-cancel-btn').addEventListener('click', closeModal);
+      $('nim-remove-next-btn')?.addEventListener('click', async () => {
+        closeModal();
+        await runMutation(
+          {
+            table: 'budget_items',
+            action: 'update',
+            id: itemOrTemplate.id,
+            payload: { end_cycle: curCycleKey, next_amount: null, next_partner_a_amount: null, next_partner_b_amount: null },
+          },
+          `Removed ${itemOrTemplate.name} from next month (stays in this month)`
+        );
+      });
       $('nim-reset-btn')?.addEventListener('click', async () => {
         closeModal();
         await runMutation(
@@ -3289,9 +3587,16 @@ function openItemModal(itemOrTemplate) {
         </div>
         <div class="fg">
           <label class="fl" for="im-cat">Category</label>
-          <select class="fi" id="im-cat">
-            ${allCats.map((c) => `<option value="${esc(c)}" ${c === curCat ? 'selected' : ''}>${esc(c)}</option>`).join('')}
-          </select>
+          <div class="cat-select-row">
+            <select class="fi" id="im-cat">
+              ${allCats.map((c) => `<option value="${esc(c)}" ${c === curCat ? 'selected' : ''}>${esc(c)}</option>`).join('')}
+            </select>
+            <button class="btn btn-sm" id="im-add-cat-toggle" type="button">+ New</button>
+          </div>
+          <div class="cat-inline-add hidden" id="im-new-cat-row">
+            <input class="fi" id="im-new-cat-input" type="text" placeholder="e.g. Misc" />
+            <button class="btn btn-primary btn-sm" id="im-new-cat-save" type="button">Add</button>
+          </div>
         </div>
         ${isIncome
         ? `<div class="fg">
@@ -3401,6 +3706,15 @@ function openItemModal(itemOrTemplate) {
               </div>`
         : ''
       }
+        ${supportsNextAmount
+        ? `<div class="fg">
+            <label class="toggle-row">
+              <span style="font-size:13.5px;font-weight:500;">End after this month (remove in Next Month)</span>
+              <input id="im-end-next" type="checkbox" ${itemOrTemplate.end_cycle && itemOrTemplate.end_cycle <= curCycleKey ? 'checked' : ''} />
+            </label>
+          </div>`
+        : ''
+      }
         <div class="sheet-actions">
           ${!isNew ? '<button class="btn btn-danger" id="im-delete-btn" type="button" style="margin-right:auto;">Delete</button>' : ''}
           <button class="btn" id="im-cancel-btn" type="button">Cancel</button>
@@ -3410,6 +3724,32 @@ function openItemModal(itemOrTemplate) {
     `;
 
     bindSignedAmtInputs(body);
+    const catSelect = $('im-cat');
+    const newCatRow = $('im-new-cat-row');
+    const newCatInp = $('im-new-cat-input');
+    const handleAddInlineCat = async () => {
+      const added = await addCustomCategory(newCatInp?.value || '', isIncome);
+      if (!added || !catSelect) return;
+      const updatedCats = isIncome ? getIncomeCategories() : getExpenseCategories();
+      const sorted = updatedCats.includes(added) ? updatedCats : [added, ...updatedCats];
+      catSelect.innerHTML = sorted
+        .map((c) => `<option value="${esc(c)}" ${c === added ? 'selected' : ''}>${esc(c)}</option>`)
+        .join('');
+      catSelect.value = added;
+      if (newCatInp) newCatInp.value = '';
+      newCatRow?.classList.add('hidden');
+    };
+    $('im-add-cat-toggle')?.addEventListener('click', () => {
+      newCatRow?.classList.toggle('hidden');
+      if (!newCatRow?.classList.contains('hidden')) newCatInp?.focus();
+    });
+    $('im-new-cat-save')?.addEventListener('click', handleAddInlineCat);
+    newCatInp?.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        handleAddInlineCat();
+      }
+    });
     body.querySelectorAll('[data-im-when]').forEach((b) =>
       b.addEventListener('click', () => {
         selectedStartCycle = b.dataset.imWhen;
@@ -3468,8 +3808,9 @@ function openItemModal(itemOrTemplate) {
       const custom_split_a =
         customSplitRaw !== undefined && customSplitRaw !== '' ? Math.min(1, Math.max(0, Number(customSplitRaw) / 100)) : null;
 
+      const endNextChecked = Boolean($('im-end-next')?.checked);
       const nextAmtRaw = $('im-next-amt')?.value?.trim();
-      const next_amount = supportsNextAmount
+      const next_amount = supportsNextAmount && !endNextChecked
         ? (nextAmtRaw !== undefined && nextAmtRaw !== '' ? readSignedAmt('im-next-amt', null) : null)
         : null;
 
@@ -3485,6 +3826,7 @@ function openItemModal(itemOrTemplate) {
         due_date: isPrep ? ($('im-due-date')?.value || null) : null,
         custom_split_a,
         start_cycle: supportsNextAmount ? '' : selectedStartCycle,
+        end_cycle: supportsNextAmount ? (endNextChecked ? curCycleKey : '') : (itemOrTemplate.end_cycle || ''),
         next_amount,
       };
 
@@ -3493,15 +3835,21 @@ function openItemModal(itemOrTemplate) {
         payload.partner_a_amount = Number($('im-pa').value || 0);
         payload.partner_b_amount = Number($('im-pb').value || 0);
         if (supportsNextAmount) {
-          const parseOptNext = (elId, curVal) => {
-            const raw = $(elId)?.value?.trim();
-            if (raw === undefined || raw === '') return null;
-            const num = Number(raw);
-            return Math.abs(num - curVal) <= 0.004 ? null : num;
-          };
-          payload.next_amount = parseOptNext('im-next-j', payload.amount);
-          payload.next_partner_a_amount = parseOptNext('im-next-pa', payload.partner_a_amount);
-          payload.next_partner_b_amount = parseOptNext('im-next-pb', payload.partner_b_amount);
+          if (endNextChecked) {
+            payload.next_amount = null;
+            payload.next_partner_a_amount = null;
+            payload.next_partner_b_amount = null;
+          } else {
+            const parseOptNext = (elId, curVal) => {
+              const raw = $(elId)?.value?.trim();
+              if (raw === undefined || raw === '') return null;
+              const num = Number(raw);
+              return Math.abs(num - curVal) <= 0.004 ? null : num;
+            };
+            payload.next_amount = parseOptNext('im-next-j', payload.amount);
+            payload.next_partner_a_amount = parseOptNext('im-next-pa', payload.partner_a_amount);
+            payload.next_partner_b_amount = parseOptNext('im-next-pb', payload.partner_b_amount);
+          }
         }
       } else if (isPrep) {
         const raw = Number($('im-raw').value || 0);
@@ -3693,6 +4041,8 @@ function openPreviousMonthsModal(initialCycleKey = null) {
   let selectedKey = initialCycleKey && archive.cycles.some((c) => c.cycleKey === initialCycleKey)
     ? initialCycleKey
     : archive.cycles[0]?.cycleKey || '';
+  let chartPot = 'ALL';
+  let chartCycle = currentCycleKey;
 
   const renderArchiveBody = (body) => {
     if (!archive.count) {
@@ -3708,27 +4058,15 @@ function openPreviousMonthsModal(initialCycleKey = null) {
       return;
     }
 
-    const maxTrend = Math.max(1, ...archive.chronological.map((c) => c.totalSpent), archive.totalCurrentPotBudget);
+    const series = buildPotSpendSeries(h, state.items, state.spendLogs, state.snapshots, currentCycleKey, chartPot, 6);
+    if (chartPot !== 'ALL' && !series.potNames.includes(chartPot)) chartPot = 'ALL';
     const deltaSign = archive.overallDelta > 0.005 ? '↑ ' : archive.overallDelta < -0.005 ? '↓ ' : '';
     const deltaCls = archive.overallDelta > 0.005 ? 'insight-delta-up' : archive.overallDelta < -0.005 ? 'insight-delta-down' : '';
     const deltaText = archive.prevCycle
       ? `${deltaSign}${fmtMoney(Math.abs(archive.overallDelta))} (${Math.abs(archive.overallDeltaPct).toFixed(0)}%) vs prev`
       : `${deltaSign}${fmtMoney(Math.abs(archive.overallDelta))} vs avg`;
 
-    const trendBarsHtml = archive.chronological
-      .slice(-6)
-      .map((c) => {
-        const w = Math.min(100, (c.totalSpent / maxTrend) * 100);
-        return `
-          <div class="insight-trend-row">
-            <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:3px;">
-              <span>${esc(c.label)}</span>
-              <span class="num" style="font-weight:600;">${fmtMoney(c.totalSpent)}</span>
-            </div>
-            <div class="bar-track" style="height:6px;"><div class="bar-fill" style="width:${w.toFixed(1)}%"></div></div>
-          </div>`;
-      })
-      .join('');
+    const potChartHtml = renderPotSpendChartHtml(series, chartCycle, 'archchart');
 
     const potInsightsHtml = archive.perPotInsights
       .map((p) => {
@@ -3799,8 +4137,8 @@ function openPreviousMonthsModal(initialCycleKey = null) {
             <div class="mini-stat-val ${deltaCls}" style="font-size:11.5px;">${esc(deltaText)}</div>
           </div>
         </div>
-        ${trendBarsHtml}
-        <div class="item-list" style="margin-top:6px;">${potInsightsHtml}</div>
+        ${potChartHtml}
+        <div class="item-list" style="margin-top:8px;">${potInsightsHtml}</div>
       </div>
 
       <div class="fg" style="padding-top:10px;border-top:1.5px dashed var(--paper3);">
@@ -3828,6 +4166,19 @@ function openPreviousMonthsModal(initialCycleKey = null) {
       </div>
     `;
 
+    bindPotSpendChart(body, 'archchart', {
+      onSelectPot: (potVal) => {
+        chartPot = potVal || 'ALL';
+        renderArchiveBody(body);
+      },
+      onSelectCycle: (cycleVal) => {
+        chartCycle = cycleVal;
+        if (archive.cycles.some((c) => c.cycleKey === cycleVal)) {
+          selectedKey = cycleVal;
+        }
+        renderArchiveBody(body);
+      },
+    });
     $('arch-cycle-select')?.addEventListener('change', (e) => {
       selectedKey = e.target.value;
       renderArchiveBody(body);
@@ -3907,6 +4258,7 @@ function openCategoriesModal() {
 
   const renderBody = (body) => {
     body.innerHTML = `
+      <div class="sec-sub" style="margin-bottom:10px;">Shared across both Joint and Personal items.</div>
       <div class="fg">
         <div class="fl">Expense Categories (${expCats.length})</div>
         <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;">
@@ -3955,20 +4307,34 @@ function openCategoriesModal() {
         renderBody(body);
       })
     );
-    $('add-exp-cat-btn').addEventListener('click', () => {
+    const addExpCat = () => {
       const val = $('new-exp-cat').value.trim();
-      if (val && !expCats.includes(val)) {
+      if (val && !expCats.some((c) => c.toLowerCase() === val.toLowerCase())) {
         expCats.push(val);
-        expCats.sort();
+        expCats.sort((a, b) => a.localeCompare(b));
         renderBody(body);
       }
-    });
-    $('add-inc-cat-btn').addEventListener('click', () => {
+    };
+    const addIncCat = () => {
       const val = $('new-inc-cat').value.trim();
-      if (val && !incCats.includes(val)) {
+      if (val && !incCats.some((c) => c.toLowerCase() === val.toLowerCase())) {
         incCats.push(val);
-        incCats.sort();
+        incCats.sort((a, b) => a.localeCompare(b));
         renderBody(body);
+      }
+    };
+    $('add-exp-cat-btn').addEventListener('click', addExpCat);
+    $('new-exp-cat').addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        addExpCat();
+      }
+    });
+    $('add-inc-cat-btn').addEventListener('click', addIncCat);
+    $('new-inc-cat').addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        addIncCat();
       }
     });
     $('cat-close').addEventListener('click', closeModal);
@@ -4138,7 +4504,7 @@ function exportJSON(model) {
 function exportCSV(model) {
   const myScope = getMyPersonalScope();
   const myPartner = myScope === 'partner_b' ? model.partnerB : model.partnerA;
-  const rows = [['Scope', 'Section', 'Name', 'Category', 'Amount', 'Next Amount', 'Partner A', 'Next Partner A', 'Partner B', 'Next Partner B', 'Raw Cost', 'Frequency', 'Actual', 'Paid', 'Auto-Paid', 'Due Date']];
+  const rows = [['Scope', 'Section', 'Name', 'Category', 'Amount', 'Next Amount', 'Partner A', 'Next Partner A', 'Partner B', 'Next Partner B', 'Raw Cost', 'Frequency', 'Actual', 'Paid', 'Auto-Paid', 'Due Date', 'End Cycle']];
   state.items
     .filter((i) => i.scope === 'joint' || i.scope === myScope)
     .forEach((i) => {
@@ -4159,6 +4525,7 @@ function exportCSV(model) {
         i.is_paid ? 'Yes' : 'No',
         i.is_auto_paid ? 'Yes' : 'No',
         i.due_date || '',
+        i.end_cycle || '',
       ]);
     });
   rows.push([]);

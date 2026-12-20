@@ -1688,6 +1688,164 @@ body.dark .btn-gold {
   margin-bottom: 12px;
 }
 
+/* Inline Custom Categories */
+.cat-select-row {
+  display: flex;
+  gap: 6px;
+  align-items: stretch;
+}
+
+.cat-select-row .fi {
+  flex: 1;
+  min-width: 0;
+}
+
+.cat-inline-add {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+  align-items: stretch;
+}
+
+.cat-inline-add .fi {
+  flex: 1;
+  min-width: 0;
+}
+
+.chip-action {
+  border: 1px dashed var(--emerald);
+  background: transparent;
+  color: var(--emerald);
+  font-weight: 600;
+}
+
+.chip-action:hover,
+.chip-action:active {
+  background: var(--emerald-p);
+}
+
+body.dark .chip-action {
+  color: #5cc4a8;
+  border-color: #5cc4a8;
+}
+
+/* Monthly Budgeted Spend Trend Chart */
+.spend-chart-wrap {
+  margin-top: 6px;
+}
+
+.spend-chart-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  overflow: visible;
+}
+
+.chart-grid-line {
+  stroke: var(--paper3);
+  stroke-width: 1;
+}
+
+.chart-axis-lbl {
+  fill: var(--ink3);
+  font-size: 9.5px;
+  font-family: 'DM Sans', sans-serif;
+}
+
+.chart-axis-lbl.active {
+  fill: var(--ink);
+  font-weight: 700;
+}
+
+.chart-bar-group {
+  cursor: pointer;
+  transition: opacity 0.15s;
+}
+
+.chart-bar-group:hover {
+  opacity: 0.9;
+}
+
+.chart-bar-group.dim {
+  opacity: 0.45;
+}
+
+.chart-budget-line {
+  fill: none;
+  stroke: var(--gold);
+  stroke-width: 2;
+  stroke-dasharray: 4 3;
+}
+
+.spend-chart-callout {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin-top: 8px;
+  padding: 7px 10px;
+  border-radius: var(--rs);
+  background: var(--paper);
+  border: 1px solid var(--paper3);
+  font-size: 12px;
+  color: var(--ink2);
+}
+
+.spend-chart-callout strong {
+  color: var(--ink);
+}
+
+.spend-chart-legend {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--ink3);
+}
+
+.chart-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.chart-legend-swatch {
+  width: 9px;
+  height: 9px;
+  border-radius: 3px;
+  display: inline-block;
+}
+
+.chart-legend-dash {
+  width: 13px;
+  height: 0;
+  border-top: 2px dashed var(--gold);
+  display: inline-block;
+}
+
+/* Removed / Ending Items on Next Month */
+.ended-next-card {
+  border-style: dashed;
+  border-color: var(--paper3);
+}
+
+.ended-next-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--paper2);
+}
+
+.ended-next-row:last-child {
+  border-bottom: none;
+  padding-bottom: 2px;
+}
+
 @media (max-width: 768px) {
 
   input,

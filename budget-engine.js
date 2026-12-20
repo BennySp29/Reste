@@ -12,6 +12,7 @@ export const DEFAULT_EXPENSE_CATEGORIES = [
   'Insurance',
   'Investments',
   'Lifestyle',
+  'Misc',
   'Others/Irregular',
   'Phone Bill',
   'Rent or Mortgage',
@@ -498,6 +499,11 @@ export function hasNextSplitOverride(h) {
   );
 }
 
+const isEndedBeforeCycle = (item, cycleKey) =>
+  Boolean(item.end_cycle && cycleKey && item.end_cycle < cycleKey);
+const isEndingAfterCycle = (item, cycleKey) =>
+  Boolean(item.end_cycle && cycleKey && item.end_cycle <= cycleKey);
+
 function isItemChangedForNext(item) {
   if (item.section === 'income') {
     return (
@@ -592,7 +598,7 @@ export function computeBudgetModel(household, items, spendLogs, activeMonth) {
 
   const liveItems = list.filter((i) => !i.archived_cycle);
   const activeItems = activeCycleKey
-    ? liveItems.filter((i) => !i.start_cycle || i.start_cycle <= activeCycleKey)
+    ? liveItems.filter((i) => (!i.start_cycle || i.start_cycle <= activeCycleKey) && !isEndedBeforeCycle(i, activeCycleKey))
     : liveItems;
   const upcomingItems = activeCycleKey
     ? liveItems.filter((i) => i.start_cycle && i.start_cycle > activeCycleKey)
@@ -626,7 +632,8 @@ export function computeBudgetModel(household, items, spendLogs, activeMonth) {
   snap.partnerA.upcomingItems = upcomingItems.filter((i) => i.scope === 'partner_a');
   snap.partnerB.upcomingItems = upcomingItems.filter((i) => i.scope === 'partner_b');
 
-  const isEndingThisCycle = (i) => i.section === 'personal_budgeted';
+  const isEndingThisCycle = (i) =>
+    i.section === 'personal_budgeted' || isEndingAfterCycle(i, activeCycleKey);
   const endingOneOffItems = activeItems.filter(isEndingThisCycle);
   let nextMonthPreview = null;
   if (nextCycleKey) {
@@ -634,7 +641,7 @@ export function computeBudgetModel(household, items, spendLogs, activeMonth) {
     liveItems.forEach((i) => {
       const isFuture = Boolean(i.start_cycle && activeCycleKey && i.start_cycle > activeCycleKey);
       if (isFuture) {
-        if (i.start_cycle <= nextCycleKey) nextList.push(i);
+        if (i.start_cycle <= nextCycleKey && !isEndedBeforeCycle(i, nextCycleKey)) nextList.push(i);
         return;
       }
       if (isEndingThisCycle(i)) return;
@@ -674,9 +681,12 @@ export function computeBudgetModel(household, items, spendLogs, activeMonth) {
       startingJoint: upcomingJointItems.filter((i) => i.start_cycle <= nextCycleKey),
       startingPersonalA: snap.partnerA.upcomingItems.filter((i) => i.start_cycle <= nextCycleKey),
       startingPersonalB: snap.partnerB.upcomingItems.filter((i) => i.start_cycle <= nextCycleKey),
-      changedJoint: activeItems.filter((i) => i.scope === 'joint' && isItemChangedForNext(i)),
-      changedPersonalA: activeItems.filter((i) => i.scope === 'partner_a' && isItemChangedForNext(i)),
-      changedPersonalB: activeItems.filter((i) => i.scope === 'partner_b' && isItemChangedForNext(i)),
+      changedJoint: activeItems.filter((i) => i.scope === 'joint' && !isEndingThisCycle(i) && isItemChangedForNext(i)),
+      changedPersonalA: activeItems.filter((i) => i.scope === 'partner_a' && !isEndingThisCycle(i) && isItemChangedForNext(i)),
+      changedPersonalB: activeItems.filter((i) => i.scope === 'partner_b' && !isEndingThisCycle(i) && isItemChangedForNext(i)),
+      endingJoint: activeItems.filter((i) => i.scope === 'joint' && i.section !== 'personal_budgeted' && isEndingAfterCycle(i, activeCycleKey)),
+      endingPersonalA: activeItems.filter((i) => i.scope === 'partner_a' && i.section !== 'personal_budgeted' && isEndingAfterCycle(i, activeCycleKey)),
+      endingPersonalB: activeItems.filter((i) => i.scope === 'partner_b' && i.section !== 'personal_budgeted' && isEndingAfterCycle(i, activeCycleKey)),
       clearingPersonalA: activeItems.filter((i) => i.scope === 'partner_a' && i.section === 'personal_budgeted'),
       clearingPersonalB: activeItems.filter((i) => i.scope === 'partner_b' && i.section === 'personal_budgeted'),
       endingOneOffCount: endingOneOffItems.length,
@@ -730,16 +740,21 @@ export function computeNextMonthModel(household, items, currentCycleKey) {
 
   const liveItems = list.filter((i) => !i.archived_cycle);
   const nextItems = [];
+  const endedNextItems = [];
 
   liveItems.forEach((i) => {
     const isFuture = Boolean(i.start_cycle && curKey && i.start_cycle > curKey);
     if (isFuture) {
-      if (nextCycleKey && i.start_cycle <= nextCycleKey) {
+      if (nextCycleKey && i.start_cycle <= nextCycleKey && !isEndedBeforeCycle(i, nextCycleKey)) {
         nextItems.push({ ...i, _isFutureNew: true });
       }
       return;
     }
     if (i.section === 'personal_budgeted') return;
+    if (isEndingAfterCycle(i, curKey)) {
+      endedNextItems.push({ ...i });
+      return;
+    }
     nextItems.push(applyNextMonthOverride(i, true));
   });
 
@@ -780,6 +795,7 @@ export function computeNextMonthModel(household, items, currentCycleKey) {
     nextCycleRange,
     monthLogs: [],
     potTrackers,
+    endedNextItems,
   };
 }
 
@@ -920,5 +936,113 @@ export function buildArchiveAndInsights(household, items, spendLogs, snapshots, 
     overallDelta,
     overallDeltaPct,
     perPotInsights,
+  };
+}
+
+export function buildPotSpendSeries(
+  household,
+  items,
+  spendLogs,
+  snapshots,
+  currentCycleKey,
+  selectedPot = 'ALL',
+  maxMonths = 6
+) {
+  const h = household || {};
+  const list = Array.isArray(items) ? items : [];
+  const logs = Array.isArray(spendLogs) ? spendLogs : [];
+  const snaps = Array.isArray(snapshots) ? snapshots : [];
+  const paydayDay = clampPayday(h.payday_day ?? 1);
+  const curKey = !currentCycleKey || currentCycleKey === 'current' ? resolveActiveCycleKey(h) : currentCycleKey;
+  const archive = buildArchiveAndInsights(h, list, logs, snaps, curKey);
+  const activePots = list.filter(
+    (i) =>
+      !i.archived_cycle &&
+      i.scope === 'joint' &&
+      i.section === 'budgeted_expense' &&
+      (!i.start_cycle || i.start_cycle <= curKey) &&
+      (!i.end_cycle || i.end_cycle >= curKey)
+  );
+
+  const curPotTotals = {};
+  logs.forEach((l) => {
+    const ck = l.spend_date ? getCycleKeyForDate(l.spend_date, paydayDay) : l.month_key;
+    if (ck !== curKey) return;
+    const pn = l.pot_name || 'Other';
+    curPotTotals[pn] = (curPotTotals[pn] || 0) + Number(l.amount || 0);
+  });
+
+  const curPotBudgets = {};
+  activePots.forEach((p) => {
+    curPotBudgets[p.name] = Number(p.amount || 0);
+  });
+
+  const curRange = getCycleRange(curKey, paydayDay);
+  const allEntries = [
+    ...archive.chronological.map((c) => ({ ...c, isCurrent: false })),
+    {
+      cycleKey: curKey,
+      label: curRange.shortLabel,
+      fullLabel: curRange.fullLabel,
+      potTotals: curPotTotals,
+      potBudgets: curPotBudgets,
+      totalSpent: Object.values(curPotTotals).reduce((s, v) => s + Number(v || 0), 0),
+      isCurrent: true,
+    },
+  ].slice(-Math.max(1, maxMonths));
+
+  const potNameSet = new Set(activePots.map((p) => p.name));
+  allEntries.forEach((e) => {
+    Object.keys(e.potTotals || {}).forEach((pn) => potNameSet.add(pn));
+    Object.keys(e.potBudgets || {}).forEach((pn) => potNameSet.add(pn));
+  });
+  const potNames = [...potNameSet].sort((a, b) => a.localeCompare(b));
+
+  const monthsShort = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const getAxisLabel = (entry) => {
+    if (entry.isCurrent && allEntries.length > 1) return 'Now';
+    const match = String(entry.cycleKey || '').match(/^(\d{4})-(\d{2})$/);
+    if (match) return monthsShort[Number(match[2]) - 1] || entry.label;
+    return String(entry.label || '').slice(0, 6);
+  };
+
+  const isAll = !selectedPot || selectedPot === 'ALL';
+  const currentBudget = isAll
+    ? Object.values(curPotBudgets).reduce((s, v) => s + Number(v || 0), 0)
+    : Number(curPotBudgets[selectedPot] || 0);
+
+  const points = allEntries.map((entry) => {
+    const spent = isAll
+      ? Object.values(entry.potTotals || {}).reduce((s, v) => s + Number(v || 0), 0)
+      : Number(entry.potTotals?.[selectedPot] || 0);
+    const hasBudgets = Object.keys(entry.potBudgets || {}).length > 0;
+    const budget = hasBudgets
+      ? isAll
+        ? Object.values(entry.potBudgets || {}).reduce((s, v) => s + Number(v || 0), 0)
+        : Number(entry.potBudgets?.[selectedPot] ?? currentBudget)
+      : currentBudget;
+    return {
+      cycleKey: entry.cycleKey,
+      shortLabel: entry.label,
+      axisLabel: getAxisLabel(entry),
+      fullLabel: entry.fullLabel,
+      isCurrent: entry.isCurrent,
+      spent: Number(spent.toFixed(2)),
+      budget: Number(budget.toFixed(2)),
+      over: budget > 0 && spent > budget + 0.004,
+    };
+  });
+
+  const maxVal = Math.max(1, ...points.map((pt) => Math.max(pt.spent, pt.budget)));
+  const avgSpent =
+    points.length > 0 ? points.reduce((s, pt) => s + pt.spent, 0) / points.length : 0;
+
+  return {
+    selectedPot: isAll ? 'ALL' : selectedPot,
+    potNames,
+    points,
+    maxVal,
+    avgSpent,
+    currentBudget,
   };
 }
